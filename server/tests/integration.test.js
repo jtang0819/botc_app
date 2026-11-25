@@ -1,16 +1,10 @@
 /**
- * Integration tests for the BotC server socket flow.
- *
- * Creates a real Express/Socket.io server on a random port for each test
- * suite, then simulates storytellers and players connecting as socket clients.
+ * Integration tests: real createServer() factory on random ports, real
+ * socket.io-client connections.
  */
-
 const http = require('http');
-const { Server } = require('socket.io');
 const { io: ioc } = require('socket.io-client');
-const { buildAssignments } = require('../gameLogic');
-
-// ─── Shared test data ────────────────────────────────────────────────────────
+const { createServer, ROOM_CODE_RE } = require('../app');
 
 const rolesData = require('../../client/src/roles.json');
 const contemptRaw = require('../../Contempt.json');
@@ -25,321 +19,525 @@ const contemptScript = {
     .filter(Boolean),
 };
 
-// ─── Server factory ──────────────────────────────────────────────────────────
+const BIG_LIMITS = {
+  create: { points: 1000, duration: 60 },
+  join: { points: 1000, duration: 60 },
+  global: { points: 100000, duration: 10 },
+};
 
-function createTestServer() {
-  const express = require('express');
-  const cors = require('cors');
-  const app = express();
-  app.use(cors());
+let ctx;
+let clients;
 
-  const server = http.createServer(app);
-  const io = new Server(server, { cors: { origin: '*' } });
-  const games = {};
-  const generateRoomCode = () => Math.random().toString(36).substring(2, 6).toUpperCase();
-
-  io.on('connection', (socket) => {
-    socket.on('create_room', (scriptData) => {
-      const roomCode = generateRoomCode();
-      games[roomCode] = {
-        storytellerId: socket.id,
-        script: scriptData || { characters: [] },
-        players: {},
-        status: 'waiting',
-      };
-      socket.join(roomCode);
-      socket.emit('room_created', { roomCode });
-    });
-
-    socket.on('join_room', ({ roomCode, playerName }) => {
-      const game = games[roomCode];
-      if (game && game.status === 'waiting') {
-        game.players[socket.id] = { id: socket.id, name: playerName, character: null };
-        socket.join(roomCode);
-        io.to(game.storytellerId).emit('players_updated', Object.values(game.players));
-        socket.emit('join_success', { roomCode, script: game.script });
-      } else {
-        socket.emit('error', 'Room not found or game already started.');
-      }
-    });
-
-    socket.on('start_game', ({ roomCode }) => {
-      const game = games[roomCode];
-      if (!game || game.storytellerId !== socket.id) return;
-
-      const playerIds = Object.keys(game.players);
-      const { assignments, error } = buildAssignments(playerIds, game.script.characters || []);
-
-      if (error) {
-        socket.emit('error', error);
-        return;
-      }
-
-      const assignmentsList = assignments.map(({ playerId, character }) => {
-        game.players[playerId].character = character;
-        io.to(playerId).emit('receive_character', { character });
-        return { playerName: game.players[playerId].name, character };
-      });
-
-      game.status = 'playing';
-      socket.emit('game_started', { assignments: assignmentsList });
-    });
-  });
-
-  return new Promise((resolve) => {
-    server.listen(0, () => {
-      const port = server.address().port;
-      const url = `http://localhost:${port}`;
-      const connect = () => ioc(url, { forceNew: true });
-      const close = () => new Promise((res) => io.close(() => server.close(res)));
-      resolve({ connect, close, port });
-    });
-  });
+async function start(options = {}) {
+  const inst = createServer({ limits: BIG_LIMITS, log: () => {}, ...options });
+  await new Promise(r => inst.server.listen(0, '127.0.0.1', r));
+  inst.url = `http://127.0.0.1:${inst.server.address().port}`;
+  ctx = inst;
+  return inst;
 }
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function waitFor(socket, event, timeoutMs = 8000) {
+function connect(extra = {}) {
+  const c = ioc(ctx.url, { transports: ['websocket'], forceNew: true, reconnection: false, ...extra });
+  c.errors = [];
+  c.on('error', m => c.errors.push(m));
+  clients.push(c);
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`Timeout waiting for '${event}'`)), timeoutMs);
-    socket.once(event, (data) => { clearTimeout(t); resolve(data); });
+    c.on('connect', () => resolve(c));
+    c.on('connect_error', reject);
   });
 }
 
-/**
- * Creates a complete game: storyteller creates room, N players join,
- * storyteller starts the game. Returns { storyteller, players, assignments }.
- */
-async function runFullGame(connect, playerNames = ['A', 'B', 'C', 'D', 'E', 'F', 'G']) {
-  const storyteller = connect();
-  storyteller.emit('create_room', contemptScript);
-  const { roomCode } = await waitFor(storyteller, 'room_created');
+const once = (c, ev, ms = 2000) => new Promise((resolve, reject) => {
+  const t = setTimeout(() => reject(new Error(`timeout waiting for ${ev}`)), ms);
+  c.once(ev, (d) => { clearTimeout(t); resolve(d); });
+});
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-  const players = playerNames.map(() => connect());
-
-  const allJoined = new Promise((resolve) => {
-    storyteller.on('players_updated', (list) => {
-      if (list.length === playerNames.length) resolve(list);
-    });
-  });
-
-  const charPromises = players.map(p => waitFor(p, 'receive_character'));
-  players.forEach((p, i) => p.emit('join_room', { roomCode, playerName: playerNames[i] }));
-  await allJoined;
-
-  const gameStarted = waitFor(storyteller, 'game_started');
-  storyteller.emit('start_game', { roomCode });
-  const { assignments } = await gameStarted;
-  const receivedChars = await Promise.all(charPromises);
-
-  return { storyteller, players, roomCode, assignments, receivedChars };
+async function createRoom(script = contemptScript, st) {
+  st = st || await connect();
+  const p = once(st, 'room_created');
+  st.emit('create_room', script);
+  const { roomCode } = await p;
+  return { st, roomCode };
 }
 
-// ─── Tests ───────────────────────────────────────────────────────────────────
+// Emit and wait for 'error' (returns message)
+async function expectError(c, emitFn) {
+  const p = once(c, 'error');
+  emitFn();
+  return p;
+}
 
-describe('Room creation', () => {
-  let srv;
-  beforeAll(async () => { srv = await createTestServer(); });
-  afterAll(() => srv.close());
+async function joinPlayer(roomCode, name) {
+  const p = await connect();
+  const ok = once(p, 'join_success');
+  p.emit('join_room', { roomCode, playerName: name });
+  await ok;
+  return p;
+}
 
-  test('storyteller receives a 4-character alphanumeric room code', async () => {
-    const st = srv.connect();
-    try {
-      st.emit('create_room', contemptScript);
-      const { roomCode } = await waitFor(st, 'room_created');
-      expect(roomCode).toMatch(/^[A-Z0-9]{4}$/);
-    } finally {
-      st.disconnect();
+beforeEach(() => { clients = []; });
+afterEach(async () => {
+  clients.forEach(c => c.close());
+  if (ctx) await ctx.close();
+  ctx = null;
+});
+
+describe('Room creation and codes', () => {
+  test('room code is 5 chars from the unambiguous alphabet', async () => {
+    await start();
+    for (let i = 0; i < 10; i++) {
+      const { roomCode } = await createRoom();
+      expect(roomCode).toMatch(ROOM_CODE_RE);
+      expect(roomCode).toMatch(/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}$/);
     }
   });
 
-  test('two simultaneous rooms get different codes', async () => {
-    const [st1, st2] = [srv.connect(), srv.connect()];
-    try {
-      st1.emit('create_room', contemptScript);
-      st2.emit('create_room', contemptScript);
-      const [r1, r2] = await Promise.all([
-        waitFor(st1, 'room_created'),
-        waitFor(st2, 'room_created'),
-      ]);
-      expect(r1.roomCode).not.toBe(r2.roomCode);
-    } finally {
-      st1.disconnect();
-      st2.disconnect();
-    }
+  test('games is a Map and prototype-ish codes do not resolve', async () => {
+    await start();
+    expect(ctx.games).toBeInstanceOf(Map);
+    const p = await connect();
+    const msg = await expectError(p, () => p.emit('join_room', { roomCode: '__proto__', playerName: 'A' }));
+    expect(msg).toMatch(/not found/i);
+  });
+
+  test('collision is regenerated', async () => {
+    const codes = ['AAAAA', 'AAAAA', 'AAAAA', 'BBBBB'];
+    await start({ generateRoomCode: () => codes.shift() });
+    const a = await createRoom();
+    const b = await createRoom();
+    expect(a.roomCode).toBe('AAAAA');
+    expect(b.roomCode).toBe('BBBBB');
+  });
+
+  test('persistent collision yields Server is busy', async () => {
+    await start({ generateRoomCode: () => 'AAAAA' });
+    await createRoom();
+    const st2 = await connect();
+    const msg = await expectError(st2, () => st2.emit('create_room', contemptScript));
+    expect(msg).toBe('Server is busy');
+  });
+
+  test('room cap', async () => {
+    await start({ maxRooms: 2 });
+    await createRoom();
+    await createRoom();
+    const st = await connect();
+    const msg = await expectError(st, () => st.emit('create_room', contemptScript));
+    expect(msg).toBe('Server is busy');
+    expect(ctx.games.size).toBe(2);
+  });
+
+  test('one room per storyteller: new room replaces old', async () => {
+    await start();
+    const { st, roomCode: first } = await createRoom();
+    const player = await joinPlayer(first, 'Alice');
+    const closed = once(player, 'error');
+    const { roomCode: second } = await createRoom(contemptScript, st);
+    expect(await closed).toBe('Room closed');
+    expect(ctx.games.has(first)).toBe(false);
+    expect(ctx.games.has(second)).toBe(true);
+    expect(ctx.games.size).toBe(1);
+    // player is free to join the new room
+    const ok = once(player, 'join_success');
+    player.emit('join_room', { roomCode: second, playerName: 'Alice' });
+    await ok;
   });
 });
 
-describe('Player joining', () => {
-  let srv;
-  beforeAll(async () => { srv = await createTestServer(); });
-  afterAll(() => srv.close());
-
-  test('player receives join_success with room code', async () => {
-    const st = srv.connect();
-    st.emit('create_room', contemptScript);
-    const { roomCode } = await waitFor(st, 'room_created');
-
-    const player = srv.connect();
-    try {
-      player.emit('join_room', { roomCode, playerName: 'Alice' });
-      const result = await waitFor(player, 'join_success');
-      expect(result.roomCode).toBe(roomCode);
-    } finally {
-      player.disconnect();
-      st.disconnect();
-    }
+describe('Script validation', () => {
+  const bad = {
+    'not an object': 'hi',
+    'array': [],
+    'null': null,
+    'no characters': { scriptName: 'x' },
+    'characters not array': { characters: 'x' },
+    'too many characters': { characters: Array.from({ length: 101 }, (_, i) => ({ id: `c${i}`, name: 'n', team: 'townsfolk' })) },
+    'bad id chars': { characters: [{ id: 'a b!', name: 'n', team: 'townsfolk' }] },
+    'id too long': { characters: [{ id: 'a'.repeat(51), name: 'n', team: 'townsfolk' }] },
+    'name too long': { characters: [{ id: 'a', name: 'n'.repeat(61), team: 'townsfolk' }] },
+    'bad team': { characters: [{ id: 'a', name: 'n', team: 'wizard' }] },
+    'scriptName too long': { scriptName: 'x'.repeat(61), characters: [] },
+    'scriptName non-string': { scriptName: 5, characters: [] },
+    'character non-object': { characters: ['x'] },
+  };
+  test.each(Object.entries(bad))('rejects %s', async (_label, payload) => {
+    await start();
+    const st = await connect();
+    const msg = await expectError(st, () => st.emit('create_room', payload));
+    expect(typeof msg).toBe('string');
+    expect(ctx.games.size).toBe(0);
   });
 
-  test('storyteller is notified when a player joins', async () => {
-    const st = srv.connect();
-    st.emit('create_room', contemptScript);
-    const { roomCode } = await waitFor(st, 'room_created');
-
-    const player = srv.connect();
-    player.emit('join_room', { roomCode, playerName: 'Bob' });
-    try {
-      const list = await waitFor(st, 'players_updated');
-      expect(list).toHaveLength(1);
-      expect(list[0].name).toBe('Bob');
-    } finally {
-      player.disconnect();
-      st.disconnect();
-    }
-  });
-
-  test('player count grows as more players join', async () => {
-    const st = srv.connect();
-    st.emit('create_room', contemptScript);
-    const { roomCode } = await waitFor(st, 'room_created');
-
-    const names = ['P1', 'P2', 'P3'];
-    const players = names.map(() => srv.connect());
-    const lastUpdate = new Promise((resolve) => {
-      st.on('players_updated', (list) => { if (list.length === 3) resolve(list); });
-    });
-    players.forEach((p, i) => p.emit('join_room', { roomCode, playerName: names[i] }));
-
-    try {
-      const list = await lastUpdate;
-      expect(list).toHaveLength(3);
-    } finally {
-      players.forEach(p => p.disconnect());
-      st.disconnect();
-    }
-  });
-
-  test('player receives error when joining a non-existent room', async () => {
-    const player = srv.connect();
-    try {
-      player.emit('join_room', { roomCode: 'ZZZZ', playerName: 'Ghost' });
-      const msg = await waitFor(player, 'error');
-      expect(msg).toMatch(/not found/i);
-    } finally {
-      player.disconnect();
-    }
+  test('accepts and strips extra fields; 100 chars ok; Unknown team ok', async () => {
+    await start();
+    const characters = Array.from({ length: 100 }, (_, i) => ({
+      id: `c${i}`, name: 'N', team: i === 0 ? 'Unknown' : 'townsfolk', evil: '<script>', ability: 'x',
+    }));
+    const { roomCode } = await createRoom({ scriptName: 'S', characters, extra: 1 });
+    const game = ctx.games.get(roomCode);
+    expect(Object.keys(game.script).sort()).toEqual(['characters', 'scriptName']);
+    expect(Object.keys(game.script.characters[0]).sort()).toEqual(['id', 'name', 'team']);
+    expect(game.script.characters).toHaveLength(100);
   });
 });
 
-describe('Full game flow — 7 players', () => {
-  let srv, storyteller, players, assignments, receivedChars;
-
-  beforeAll(async () => {
-    srv = await createTestServer();
-    ({ storyteller, players, assignments, receivedChars } =
-      await runFullGame(srv.connect));
+describe('Joining', () => {
+  test('join_success, storyteller sees [{id,name}] without socket ids', async () => {
+    await start();
+    const { st, roomCode } = await createRoom();
+    const upd = once(st, 'players_updated');
+    const p = await connect();
+    const ok = once(p, 'join_success');
+    p.emit('join_room', { roomCode, playerName: '  Alice ' });
+    const joined = await ok;
+    expect(joined.roomCode).toBe(roomCode);
+    expect(joined.script.characters.length).toBe(contemptScript.characters.length);
+    const list = await upd;
+    expect(list).toHaveLength(1);
+    expect(list[0].name).toBe('Alice');
+    expect(Object.keys(list[0]).sort()).toEqual(['id', 'name']);
+    expect(list[0].id).not.toBe(p.id);
   });
 
-  afterAll(async () => {
-    storyteller.disconnect();
-    players.forEach(p => p.disconnect());
-    await srv.close();
+  test('lowercase room code is accepted', async () => {
+    await start();
+    const { roomCode } = await createRoom();
+    await joinPlayer(roomCode.toLowerCase(), 'Al');
   });
 
-  test('storyteller receives one assignment per player', () => {
-    expect(assignments).toHaveLength(7);
+  test.each([
+    ['empty', ''], ['whitespace', '   '], ['too long', 'x'.repeat(21)],
+    ['number', 5], ['null', null], ['control char', 'a\nb'],
+  ])('rejects name: %s', async (_l, name) => {
+    await start();
+    const { roomCode } = await createRoom();
+    const p = await connect();
+    await expectError(p, () => p.emit('join_room', { roomCode, playerName: name }));
+    expect([...ctx.games.get(roomCode).players]).toHaveLength(0);
   });
 
-  test('every assignment has a player name, character name, and valid team', () => {
-    assignments.forEach(a => {
-      expect(a.playerName).toBeTruthy();
-      expect(a.character.name).toBeTruthy();
-      expect(['townsfolk', 'outsider', 'minion', 'demon']).toContain(a.character.team);
-    });
+  test('20-char name ok; duplicates rejected case-insensitively', async () => {
+    await start();
+    const { roomCode } = await createRoom();
+    await joinPlayer(roomCode, 'x'.repeat(20));
+    await joinPlayer(roomCode, 'Alice');
+    const p = await connect();
+    const msg = await expectError(p, () => p.emit('join_room', { roomCode, playerName: ' aLiCe ' }));
+    expect(msg).toMatch(/taken/i);
   });
 
-  test('team distribution is 5 townsfolk, 0 outsiders, 1 minion, 1 demon', () => {
-    const teams = {};
-    assignments.forEach(a => {
-      teams[a.character.team] = (teams[a.character.team] || 0) + 1;
-    });
-    expect(teams).toMatchObject({ townsfolk: 5, minion: 1, demon: 1 });
-    expect(teams.outsider).toBeUndefined();
+  test('player cap of 15', async () => {
+    await start();
+    const { roomCode } = await createRoom();
+    for (let i = 0; i < 15; i++) await joinPlayer(roomCode, `P${i}`);
+    const p = await connect();
+    const msg = await expectError(p, () => p.emit('join_room', { roomCode, playerName: 'Extra' }));
+    expect(msg).toMatch(/full/i);
+    expect(ctx.games.get(roomCode).players.size).toBe(15);
   });
 
-  test('each player socket receives a unique character', () => {
-    const charIds = receivedChars.map(r => r.character.id);
-    expect(new Set(charIds).size).toBe(7);
+  test('a socket may only be in one room', async () => {
+    await start();
+    const a = await createRoom();
+    const b = await createRoom();
+    const p = await joinPlayer(a.roomCode, 'Alice');
+    const msg = await expectError(p, () => p.emit('join_room', { roomCode: b.roomCode, playerName: 'Alice' }));
+    expect(msg).toMatch(/already/i);
+    expect(ctx.games.get(b.roomCode).players.size).toBe(0);
+    // storyteller can't join as player either
+    const msg2 = await expectError(a.st, () => a.st.emit('join_room', { roomCode: b.roomCode, playerName: 'ST' }));
+    expect(msg2).toMatch(/already/i);
   });
 
-  test('characters received by players match the storyteller assignment list', () => {
-    const playerCharIds = new Set(receivedChars.map(r => r.character.id));
-    const storytellerCharIds = new Set(assignments.map(a => a.character.id));
-    expect(playerCharIds).toEqual(storytellerCharIds);
-  });
-
-  test('each player receives a character with an id present in the script', () => {
-    const scriptIds = new Set(contemptScript.characters.map(c => c.id));
-    receivedChars.forEach(({ character }) => {
-      expect(scriptIds.has(character.id)).toBe(true);
-    });
+  test('nonexistent room errors', async () => {
+    await start();
+    const p = await connect();
+    const msg = await expectError(p, () => p.emit('join_room', { roomCode: 'ZZZZZ', playerName: 'Ghost' }));
+    expect(msg).toMatch(/not found/i);
   });
 });
 
-describe('Game start — error cases', () => {
-  let srv;
-  beforeAll(async () => { srv = await createTestServer(); });
-  afterAll(() => srv.close());
-
-  test('start_game with fewer than 5 players returns an error', async () => {
-    const st = srv.connect();
-    st.emit('create_room', contemptScript);
-    const { roomCode } = await waitFor(st, 'room_created');
-
-    const players = [srv.connect(), srv.connect(), srv.connect()];
-    const allJoined = new Promise((resolve) => {
-      st.on('players_updated', (list) => { if (list.length === 3) resolve(); });
-    });
-    players.forEach((p, i) => p.emit('join_room', { roomCode, playerName: `P${i}` }));
-    await allJoined;
-
-    const errPromise = waitFor(st, 'error');
+describe('Game start', () => {
+  async function fullGame(n = 7) {
+    const { st, roomCode } = await createRoom();
+    const players = [];
+    for (let i = 0; i < n; i++) players.push(await joinPlayer(roomCode, `Player${i}`));
+    const chars = players.map(p => once(p, 'receive_character'));
+    const started = once(st, 'game_started');
     st.emit('start_game', { roomCode });
-    const msg = await errPromise;
-    expect(msg).toMatch(/need 5-15/i);
+    return { st, roomCode, players, assignments: (await started).assignments, received: await Promise.all(chars) };
+  }
 
-    players.forEach(p => p.disconnect());
-    st.disconnect();
+  test('assigns roles; each player gets only own role; no duplicates', async () => {
+    await start();
+    const { assignments, received, players } = await fullGame(7);
+    expect(assignments).toHaveLength(7);
+    const ids = received.map(r => r.character.id);
+    expect(new Set(ids).size).toBe(7);
+    assignments.forEach(a => expect(Object.keys(a).sort()).toEqual(['character', 'playerName']));
+    // players never see game_started / others' assignments
+    let leaked = false;
+    players.forEach(p => p.on('game_started', () => { leaked = true; }));
+    await sleep(100);
+    expect(leaked).toBe(false);
+    // storyteller list matches
+    received.forEach((r, i) => {
+      const a = assignments.find(x => x.playerName === `Player${i}`);
+      expect(a.character.id).toBe(r.character.id);
+    });
   });
 
-  test('start_game is ignored when sent by a non-storyteller socket', async () => {
-    const st = srv.connect();
-    const impostor = srv.connect();
-    st.emit('create_room', contemptScript);
-    const { roomCode } = await waitFor(st, 'room_created');
+  test('start_game works only once', async () => {
+    await start();
+    const { st, roomCode, players } = await fullGame(7);
+    const got = [];
+    players.forEach(p => p.on('receive_character', () => got.push(1)));
+    const msg = await expectError(st, () => st.emit('start_game', { roomCode }));
+    expect(msg).toMatch(/already/i);
+    await sleep(100);
+    expect(got).toHaveLength(0);
+  });
 
-    // Impostor tries to start the game — should receive no response
-    impostor.emit('start_game', { roomCode });
+  test('non-storyteller cannot start', async () => {
+    await start();
+    const { roomCode } = await createRoom();
+    const players = [];
+    for (let i = 0; i < 7; i++) players.push(await joinPlayer(roomCode, `P${i}`));
+    const msg = await expectError(players[0], () => players[0].emit('start_game', { roomCode }));
+    expect(msg).toMatch(/storyteller/i);
+    expect(ctx.games.get(roomCode).status).toBe('waiting');
+  });
 
-    await new Promise(resolve => setTimeout(resolve, 500));
+  test('too few players errors and stays waiting', async () => {
+    await start();
+    const { st, roomCode } = await createRoom();
+    await joinPlayer(roomCode, 'A');
+    const msg = await expectError(st, () => st.emit('start_game', { roomCode }));
+    expect(msg).toMatch(/5-15/);
+    expect(ctx.games.get(roomCode).status).toBe('waiting');
+  });
 
-    // Neither client should have gotten game_started
-    let fired = false;
-    st.once('game_started', () => { fired = true; });
-    await new Promise(resolve => setTimeout(resolve, 200));
-    expect(fired).toBe(false);
+  test('cannot join after start', async () => {
+    await start();
+    const { roomCode } = await fullGame(7);
+    const p = await connect();
+    const msg = await expectError(p, () => p.emit('join_room', { roomCode, playerName: 'Late' }));
+    expect(msg).toMatch(/not found|already started/i);
+  });
+});
 
-    st.disconnect();
-    impostor.disconnect();
+describe('Malformed payloads', () => {
+  const garbage = [undefined, null, 'str', 42, [], [1, 2], true, {}, { roomCode: {} }, { roomCode: ['A'], playerName: {} },
+    { roomCode: 'x'.repeat(50000), playerName: 'y'.repeat(50000) }, { __proto__: null, a: 1 }];
+
+  test.each(['create_room', 'join_room', 'start_game'])('%s survives garbage', async (event) => {
+    await start();
+    const c = await connect();
+    for (const g of garbage) c.emit(event, g);
+    c.emit(event); // no args at all
+    c.emit(event, () => {}); // ack function only
+    await sleep(300);
+    expect(c.connected).toBe(true);
+    // server still serves valid requests
+    const { roomCode } = await createRoom();
+    await joinPlayer(roomCode, 'Alice');
+    expect(ctx.games.size).toBeGreaterThanOrEqual(1);
+  });
+
+  test('unknown events are harmless', async () => {
+    await start();
+    const c = await connect();
+    c.emit('constructor', { a: 1 });
+    c.emit('__proto__', 1);
+    await sleep(100);
+    const { roomCode } = await createRoom();
+    expect(roomCode).toMatch(ROOM_CODE_RE);
+  });
+
+  test('payload over 100KB drops that connection, server survives', async () => {
+    await start();
+    const c = await connect();
+    const closed = new Promise(r => c.on('disconnect', r));
+    c.emit('create_room', { scriptName: 'x'.repeat(300 * 1024), characters: [] });
+    await closed;
+    const { roomCode } = await createRoom();
+    expect(roomCode).toMatch(ROOM_CODE_RE);
+  });
+
+  test('HTTP still served after garbage', async () => {
+    await start();
+    const c = await connect();
+    c.emit('join_room', null);
+    const res = await fetch(`${ctx.url}/`);
+    expect([200, 404]).toContain(res.status);
+  });
+});
+
+describe('Rate limiting', () => {
+  test('create_room limited per IP', async () => {
+    await start({ limits: { create: { points: 3, duration: 60 } } });
+    const st = await connect();
+    let limited = 0;
+    st.on('error', m => { if (/too many/i.test(m)) limited++; });
+    for (let i = 0; i < 6; i++) st.emit('create_room', contemptScript);
+    await sleep(300);
+    expect(limited).toBe(3);
+  });
+
+  test('failed joins count, and limit is per IP across sockets', async () => {
+    await start({ limits: { join: { points: 4, duration: 60 } } });
+    const a = await connect();
+    const b = await connect();
+    const errs = [];
+    a.on('error', m => errs.push(m));
+    b.on('error', m => errs.push(m));
+    for (let i = 0; i < 3; i++) a.emit('join_room', { roomCode: 'ZZZZZ', playerName: 'x' });
+    await sleep(100);
+    for (let i = 0; i < 3; i++) b.emit('join_room', { roomCode: 'ZZZZZ', playerName: 'x' });
+    await sleep(300);
+    expect(errs.filter(m => /too many/i.test(m)).length).toBe(2);
+  });
+
+  test('X-Forwarded-For last hop (added by the proxy) is used as the key; forged earlier hops are ignored', async () => {
+    await start({ limits: { create: { points: 1, duration: 60 } } });
+    const a = await connect({ extraHeaders: { 'x-forwarded-for': '9.9.9.9, 1.1.1.1' } });
+    const b = await connect({ extraHeaders: { 'x-forwarded-for': '2.2.2.2' } });
+    const ra = once(a, 'room_created');
+    a.emit('create_room', contemptScript);
+    await ra;
+    const rb = once(b, 'room_created');
+    b.emit('create_room', contemptScript);
+    await rb;
+    // Same real IP, different forged prefix: still rate limited.
+    const a2 = await connect({ extraHeaders: { 'x-forwarded-for': '8.8.8.8, 1.1.1.1' } });
+    const msg = await expectError(a2, () => a2.emit('create_room', contemptScript));
+    expect(msg).toMatch(/too many/i);
+  });
+
+  test('global event limiter', async () => {
+    await start({ limits: { global: { points: 5, duration: 10 } } });
+    const c = await connect();
+    let limited = 0;
+    c.on('error', m => { if (/too many/i.test(m)) limited++; });
+    for (let i = 0; i < 10; i++) c.emit('whatever', {});
+    await sleep(300);
+    expect(limited).toBe(5);
+  });
+});
+
+describe('Disconnect cleanup and TTL', () => {
+  test('player leaving while waiting is removed and storyteller updated', async () => {
+    await start();
+    const { st, roomCode } = await createRoom();
+    await joinPlayer(roomCode, 'Alice');
+    const bob = await joinPlayer(roomCode, 'Bob');
+    const upd = once(st, 'players_updated');
+    bob.close();
+    const list = await upd;
+    expect(list.map(p => p.name)).toEqual(['Alice']);
+    expect(ctx.games.get(roomCode).players.size).toBe(1);
+  });
+
+  test('storyteller leaving while waiting deletes room and notifies players', async () => {
+    await start();
+    const { st, roomCode } = await createRoom();
+    const p = await joinPlayer(roomCode, 'Alice');
+    const err = once(p, 'error');
+    st.close();
+    expect(await err).toBe('Room closed');
+    await sleep(50);
+    expect(ctx.games.has(roomCode)).toBe(false);
+    // freed player can join elsewhere
+    const other = await createRoom();
+    const ok = once(p, 'join_success');
+    p.emit('join_room', { roomCode: other.roomCode, playerName: 'Alice' });
+    await ok;
+  });
+
+  test('room persists when storyteller leaves mid-game (until TTL)', async () => {
+    await start();
+    const { st, roomCode } = await createRoom();
+    for (let i = 0; i < 7; i++) await joinPlayer(roomCode, `P${i}`);
+    const started = once(st, 'game_started');
+    st.emit('start_game', { roomCode });
+    await started;
+    st.close();
+    await sleep(100);
+    expect(ctx.games.has(roomCode)).toBe(true);
+  });
+
+  test('TTL sweep deletes old rooms (interval timer)', async () => {
+    await start({ roomTtlMs: 150, sweepIntervalMs: 50 });
+    const { roomCode, st } = await createRoom();
+    const exp = once(st, 'error');
+    await sleep(400);
+    expect(ctx.games.has(roomCode)).toBe(false);
+    expect(await exp).toBe('Room expired');
+  });
+
+  test('manual sweep respects age', async () => {
+    await start({ roomTtlMs: 1000, sweepIntervalMs: 100000 });
+    const { roomCode } = await createRoom();
+    ctx.sweep(Date.now());
+    expect(ctx.games.has(roomCode)).toBe(true);
+    ctx.sweep(Date.now() + 2000);
+    expect(ctx.games.has(roomCode)).toBe(false);
+  });
+
+  test('close() stops the sweep timer and server', async () => {
+    const inst = await start();
+    await inst.close();
+    expect(inst.server.listening).toBe(false);
+    ctx = null;
+  });
+});
+
+describe('HTTP security', () => {
+  test('helmet headers present, x-powered-by absent', async () => {
+    await start();
+    const res = await fetch(`${ctx.url}/`);
+    expect(res.headers.get('x-powered-by')).toBeNull();
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    const csp = res.headers.get('content-security-policy');
+    expect(csp).toMatch(/default-src 'self'/);
+    expect(csp).toMatch(/connect-src 'self' ws: wss:/);
+    expect(csp).not.toMatch(/upgrade-insecure-requests/);
+    expect(res.headers.get('x-frame-options')).toBeTruthy();
+  });
+
+  test('CORS: disallowed origin gets no ACAO header; allowed origin does', async () => {
+    await start();
+    const bad = await fetch(`${ctx.url}/`, { headers: { Origin: 'https://evil.example' } });
+    expect(bad.headers.get('access-control-allow-origin')).toBeNull();
+    const good = await fetch(`${ctx.url}/`, { headers: { Origin: 'https://botc.tangwalksdogs.com' } });
+    expect(good.headers.get('access-control-allow-origin')).toBe('https://botc.tangwalksdogs.com');
+  });
+
+  test('socket handshake from disallowed origin is refused', async () => {
+    await start();
+    const c = ioc(ctx.url, {
+      transports: ['websocket'], forceNew: true, reconnection: false,
+      extraHeaders: { Origin: 'https://evil.example' },
+    });
+    clients.push(c);
+    const err = await new Promise(r => c.on('connect_error', r));
+    expect(err).toBeTruthy();
+    expect(c.connected).toBe(false);
+  });
+
+  test('socket handshake from allowed and same-host origins works', async () => {
+    await start();
+    const c1 = await connect({ extraHeaders: { Origin: 'http://localhost:5173' } });
+    expect(c1.connected).toBe(true);
+    const c2 = await connect({ extraHeaders: { Origin: ctx.url } });
+    expect(c2.connected).toBe(true);
+  });
+
+  test('unmatched route without build output does not crash', async () => {
+    await start({ publicDir: '/nonexistent-dir-xyz' });
+    const res = await fetch(`${ctx.url}/some/spa/route`);
+    expect(res.status).toBe(404);
+    await new Promise(r => http.get(ctx.url, r).on('response', x => { x.resume(); r(); }));
   });
 });

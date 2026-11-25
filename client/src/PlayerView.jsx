@@ -87,11 +87,11 @@ export default function PlayerView({ socket, goBack }) {
       <form onSubmit={joinRoom} className="flex flex-col gap-4 w-full max-w-xs">
         <input 
           type="text" 
-          placeholder="Room Code (e.g. ABCD)" 
+          placeholder="Room Code (e.g. K7QXM)" 
           value={roomCode}
           onChange={(e) => setRoomCode(e.target.value)}
           className="bg-gray-800 border border-gray-600 rounded p-3 text-center text-xl uppercase placeholder:normal-case"
-          maxLength={4}
+          maxLength={5}
           required
         />
         <input 
