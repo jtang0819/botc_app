@@ -1,0 +1,8 @@
+node_modules/
+**/node_modules/
+client/dist/
+server/public/
+*.log
+.env
+.env.*
+coverage/
