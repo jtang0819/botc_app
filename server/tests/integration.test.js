@@ -227,14 +227,14 @@ describe('Joining', () => {
     expect(msg).toMatch(/taken/i);
   });
 
-  test('player cap of 15', async () => {
+  test('player cap of 20', async () => {
     await start();
     const { roomCode } = await createRoom();
-    for (let i = 0; i < 15; i++) await joinPlayer(roomCode, `P${i}`);
+    for (let i = 0; i < 20; i++) await joinPlayer(roomCode, `P${i}`);
     const p = await connect();
     const msg = await expectError(p, () => p.emit('join_room', { roomCode, playerName: 'Extra' }));
     expect(msg).toMatch(/full/i);
-    expect(ctx.games.get(roomCode).players.size).toBe(15);
+    expect(ctx.games.get(roomCode).players.size).toBe(20);
   });
 
   test('a socket may only be in one room', async () => {
@@ -259,6 +259,24 @@ describe('Joining', () => {
 });
 
 describe('Game start', () => {
+  test('20 players can join and start; exactly 5 travellers', async () => {
+    await start();
+    const travellers = rolesData.filter(r => r.team === 'traveller').map(r => ({ id: r.id, name: r.name, team: r.team }));
+    const script = { ...contemptScript, characters: [...contemptScript.characters, ...travellers] };
+    const { st, roomCode } = await createRoom(script);
+    const players = [];
+    for (let i = 0; i < 20; i++) players.push(await joinPlayer(roomCode, `Player${i}`));
+    const chars = players.map(p => once(p, 'receive_character'));
+    const started = once(st, 'game_started');
+    st.emit('start_game', { roomCode });
+    const { assignments } = await started;
+    const received = await Promise.all(chars);
+    expect(assignments).toHaveLength(20);
+    expect(received).toHaveLength(20);
+    expect(new Set(received.map(r => r.character.id)).size).toBe(20);
+    expect(received.filter(r => r.character.team === 'traveller')).toHaveLength(5);
+  });
+
   async function fullGame(n = 7) {
     const { st, roomCode } = await createRoom();
     const players = [];
@@ -314,7 +332,7 @@ describe('Game start', () => {
     const { st, roomCode } = await createRoom();
     await joinPlayer(roomCode, 'A');
     const msg = await expectError(st, () => st.emit('start_game', { roomCode }));
-    expect(msg).toMatch(/5-15/);
+    expect(msg).toMatch(/5-20/);
     expect(ctx.games.get(roomCode).status).toBe('waiting');
   });
 

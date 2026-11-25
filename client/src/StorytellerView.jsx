@@ -76,6 +76,16 @@ export default function StorytellerView({ socket, goBack }) {
             throw new Error("Unrecognized format");
           }
 
+          // Scripts usually have no Travellers; 16+ player games need them,
+          // so append all known Travellers (capped at the server's 100-character limit).
+          if (!parsedScript.characters.some(ch => ch.team === 'traveller')) {
+            const travellers = rolesData
+              .filter(r => r.team === 'traveller')
+              .map(r => ({ id: r.id, name: r.name, team: r.team }));
+            const room = Math.max(0, 100 - parsedScript.characters.length);
+            parsedScript.characters.push(...travellers.slice(0, room));
+          }
+
           setScript(parsedScript);
         } catch {
           alert('Invalid Script JSON');
@@ -153,7 +163,7 @@ export default function StorytellerView({ socket, goBack }) {
       </div>
 
       <h3 className="text-xl w-full text-left mb-2">
-        Players ({players.length} joined — need 5-15)
+        Players ({players.length} joined — need 5-20)
       </h3>
       <div className="w-full flex flex-col gap-3 mb-8">
         {players.map(p => (
@@ -168,7 +178,7 @@ export default function StorytellerView({ socket, goBack }) {
 
       <button
         onClick={startGame}
-        disabled={players.length < 5 || players.length > 15}
+        disabled={players.length < 5 || players.length > 20}
         className="bg-red-700 hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed text-white w-full py-3 rounded-lg text-lg font-bold transition-colors"
       >
         Start Game ({players.length} players)

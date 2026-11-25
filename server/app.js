@@ -22,7 +22,7 @@ const DEFAULTS = {
   allowedOrigins: 'https://botc.tangwalksdogs.com,http://localhost:5173,http://localhost:3001',
   maxHttpBufferSize: 100 * 1024,
   maxRooms: 200,
-  maxPlayers: 15,
+  maxPlayers: 20,
   maxCharacters: 100,
   roomTtlMs: 6 * 60 * 60 * 1000,
   sweepIntervalMs: 5 * 60 * 1000,
@@ -31,8 +31,10 @@ const DEFAULTS = {
   log: (...args) => console.log(...args),
   limits: {
     create: { points: 5, duration: 60 },
-    join: { points: 20, duration: 60 },
-    global: { points: 60, duration: 10 },
+    // Generous: at an in-person game every phone usually shares ONE Wi-Fi/NAT IP.
+    // 60 joins/min still makes guessing a 5-char code (32^5 = 33M) impractical.
+    join: { points: 60, duration: 60 },
+    global: { points: 300, duration: 10 },
   },
 };
 

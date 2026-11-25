@@ -98,16 +98,16 @@ module.exports = [
       const s = await L.connect(srv);
       const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       const code = () => Array.from({ length: 5 }, () => alphabet[Math.floor(Math.random() * 32)]).join('');
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 70; i++) {
         s.emit('join_room', { roomCode: code(), playerName: 'Brute' });
-        await sleep(15);
+        await sleep(5);
       }
       await sleep(300);
       const errs = s.events.filter((e) => e.event === 'error').map((e) => e.args[0]);
       const limited = errs.filter((m) => /Too many/.test(m)).length;
       const notFound = errs.filter((m) => /not found/.test(m)).length;
-      assert(limited >= 1, `no rate limiting after 30 guesses (errors: ${errs.length})`);
-      assert(notFound <= 20, `${notFound} guesses were answered before limiting (max 20)`);
+      assert(limited >= 1, `no rate limiting after 70 guesses (errors: ${errs.length})`);
+      assert(notFound <= 60, `${notFound} guesses were answered before limiting (max 60)`);
       // reconnecting from the same IP must not reset the limit
       const s2 = await L.connect(srv, { ip: s.ip });
       s2.emit('join_room', { roomCode: code(), playerName: 'Brute' });

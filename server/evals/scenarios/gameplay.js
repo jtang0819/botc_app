@@ -49,30 +49,63 @@ module.exports = [
   {
     name: 'full_range',
     async run(srv) {
-      for (let n = 5; n <= 15; n++) {
-        const g = await L.playGame(srv, script, n);
+      const fullScript = L.withTravellers(script);
+      for (let n = 5; n <= 20; n++) {
+        const g = await L.playGame(srv, fullScript, n);
         assert(g.started.assignments.length === n, `n=${n} assignments`);
         for (const p of g.players) await waitEvent(p, 'receive_character');
         assert(L.sameComposition(L.teamCounts(g.started.assignments.map((a) => a.character)), L.TEAM_COMPOSITION[n]), `n=${n} composition`);
+        const trav = g.started.assignments.filter((a) => a.character.team === 'traveller').length;
+        assert(trav === Math.max(0, n - 15), `n=${n} travellers=${trav}`);
       }
       // 4 players: clean failure
       {
         const g = await L.playGame(srv, script, 4, { start: false });
         const m = await emitExpectError(g.st, 'start_game', { roomCode: g.roomCode });
-        assert(/Need 5-15/.test(m), `4 players error: ${m}`);
+        assert(/Need 5-20/.test(m), `4 players error: ${m}`);
         await L.quiet();
         assert(!g.players.some((p) => p.events.some((e) => e.event === 'receive_character')), 'chars sent with 4 players');
         assert(!g.st.events.some((e) => e.event === 'game_started'), 'game_started with 4 players');
       }
-      // 16 players: the 16th join is refused, game does not exceed 15
+      // 21 players: the 21st join is refused, game does not exceed 20
       {
-        const g = await L.playGame(srv, script, 15, { start: false });
-        const p16 = await L.connect(srv, { ip: g.ip });
-        const m = await emitExpectError(p16, 'join_room', { roomCode: g.roomCode, playerName: 'Player16' });
-        assert(/full/i.test(m), `16th join error: ${m}`);
-        assert(!p16.events.some((e) => e.event === 'join_success'), '16th player joined');
+        const g = await L.playGame(srv, fullScript, 20, { start: false });
+        const p21 = await L.connect(srv, { ip: L.uniqueIp() });
+        const m = await emitExpectError(p21, 'join_room', { roomCode: g.roomCode, playerName: 'Player21' });
+        assert(/full/i.test(m), `21st join error: ${m}`);
+        assert(!p21.events.some((e) => e.event === 'join_success'), '21st player joined');
       }
-      return '5..15 start OK; 4 -> "Need 5-15"; 16th join -> "Room is full"';
+      return '5..20 start OK (5 travellers at 20); 4 -> "Need 5-20"; 21st join -> "Room is full"';
+    },
+  },
+  {
+    // Real game night: every phone is on the same Wi-Fi, so the server sees ONE IP.
+    // Typos and duplicate names must not lock the room out via rate limiting.
+    name: 'shared_wifi_20_players',
+    async run(srv) {
+      const ip = L.uniqueIp();
+      const { st, roomCode } = await L.createRoom(srv, L.withTravellers(script), { ip });
+      const wrongCode = roomCode === 'ZZZZZ' ? 'YYYYY' : 'ZZZZZ';
+      let mistakes = 0;
+      const players = [];
+      for (let i = 0; i < 20; i++) {
+        if (i % 2 === 0) { // every other player makes a mistake first
+          const bad = await L.connect(srv, { ip });
+          const m = i % 4 === 0
+            ? await emitExpectError(bad, 'join_room', { roomCode: wrongCode, playerName: `Player${i + 1}` })
+            : await emitExpectError(bad, 'join_room', { roomCode, playerName: i > 0 ? 'player1' : '' });
+          assert(!/Too many/.test(m), `rate limited on mistake ${mistakes + 1}: ${m}`);
+          mistakes++;
+          bad.close();
+        }
+        const { p } = await L.joinRoom(srv, roomCode, `Player${i + 1}`, { ip });
+        players.push(p);
+      }
+      st.emit('start_game', { roomCode });
+      const started = await waitEvent(st, 'game_started');
+      assert(started.assignments.length === 20, `assignments ${started.assignments.length}`);
+      for (const p of players) await waitEvent(p, 'receive_character');
+      return `20 players + ${mistakes} mistakes from one IP; game started, 5 travellers`;
     },
   },
   {

@@ -128,7 +128,7 @@ The server emits and listens to game events. Key event flows:
 
 ### Game Logic
 
-- **TEAM_COMPOSITION:** Predefined team breakdowns for player counts 5–15
+- **TEAM_COMPOSITION:** Predefined team breakdowns for player counts 5–20 (travellers for 16+)
 - **buildAssignments():** Randomly shuffles characters and assigns them to players based on team composition
 - **shuffle():** Utility for Fisher-Yates shuffling
 

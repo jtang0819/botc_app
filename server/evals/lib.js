@@ -124,6 +124,14 @@ function loadContempt() {
   return script;
 }
 
+// Mirrors the client: scripts with no Travellers get all roles.json Travellers appended.
+function withTravellers(script) {
+  if (script.characters.some((c) => c.team === 'traveller')) return script;
+  const roles = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'client', 'src', 'roles.json'), 'utf8'));
+  const trav = roles.filter((r) => r.team === 'traveller').map((r) => ({ id: r.id, name: r.name, team: r.team }));
+  return { ...script, characters: [...script.characters, ...trav].slice(0, 100) };
+}
+
 // ---- Game flow helpers ----
 async function createRoom(srv, script, opts) {
   const st = await connect(srv, opts);
@@ -158,13 +166,13 @@ async function playGame(srv, script, n, { start = true } = {}) {
 }
 
 function teamCounts(chars) {
-  const c = { townsfolk: 0, outsider: 0, minion: 0, demon: 0 };
+  const c = { townsfolk: 0, outsider: 0, minion: 0, demon: 0, traveller: 0 };
   for (const ch of chars) c[ch.team] = (c[ch.team] || 0) + 1;
   return c;
 }
 
 function sameComposition(a, b) {
-  return ['townsfolk', 'outsider', 'minion', 'demon'].every((t) => (a[t] || 0) === (b[t] || 0));
+  return ['townsfolk', 'outsider', 'minion', 'demon', 'traveller'].every((t) => (a[t] || 0) === (b[t] || 0));
 }
 
 // Raw engine.io send (bypasses socket.io-client serialization limits).
@@ -173,6 +181,6 @@ function rawSend(sock, str) {
 }
 
 module.exports = {
-  sleep, assert, startServer, connect, waitEvent, emitExpectError, quiet, loadContempt,
+  sleep, assert, startServer, connect, waitEvent, emitExpectError, quiet, loadContempt, withTravellers,
   createRoom, joinRoom, playGame, teamCounts, sameComposition, rawSend, uniqueIp, TEAM_COMPOSITION,
 };

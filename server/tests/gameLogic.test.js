@@ -1,12 +1,13 @@
 const { TEAM_COMPOSITION, shuffle, buildAssignments } = require('../gameLogic');
 
 // Build a fake script with the given team counts for testing
-function makeScript({ townsfolk = 0, outsider = 0, minion = 0, demon = 0 } = {}) {
+function makeScript({ townsfolk = 0, outsider = 0, minion = 0, demon = 0, traveller = 0 } = {}) {
   const chars = [];
   for (let i = 0; i < townsfolk; i++) chars.push({ id: `tf${i}`, name: `Townsfolk${i}`, team: 'townsfolk' });
   for (let i = 0; i < outsider;  i++) chars.push({ id: `os${i}`, name: `Outsider${i}`,  team: 'outsider'  });
   for (let i = 0; i < minion;    i++) chars.push({ id: `mn${i}`, name: `Minion${i}`,    team: 'minion'    });
   for (let i = 0; i < demon;     i++) chars.push({ id: `dm${i}`, name: `Demon${i}`,     team: 'demon'     });
+  for (let i = 0; i < traveller; i++) chars.push({ id: `tr${i}`, name: `Traveller${i}`, team: 'traveller' });
   return chars;
 }
 
@@ -17,8 +18,8 @@ function makePlayers(n) {
 // ─── TEAM_COMPOSITION ────────────────────────────────────────────────────────
 
 describe('TEAM_COMPOSITION', () => {
-  test('covers every player count from 5 to 15', () => {
-    for (let n = 5; n <= 15; n++) {
+  test('covers every player count from 5 to 20', () => {
+    for (let n = 5; n <= 20; n++) {
       expect(TEAM_COMPOSITION[n]).toBeDefined();
     }
   });
@@ -36,9 +37,13 @@ describe('TEAM_COMPOSITION', () => {
     }
   });
 
-  test('has no entry outside 5-15', () => {
+  test('has no entry outside 5-20', () => {
     expect(TEAM_COMPOSITION[4]).toBeUndefined();
-    expect(TEAM_COMPOSITION[16]).toBeUndefined();
+    expect(TEAM_COMPOSITION[21]).toBeUndefined();
+  });
+
+  test.each([16, 17, 18, 19, 20])('%d players = 15-player base + travellers', (n) => {
+    expect(TEAM_COMPOSITION[n]).toEqual({ ...TEAM_COMPOSITION[15], traveller: n - 15 });
   });
 });
 
@@ -66,7 +71,7 @@ describe('shuffle', () => {
 
 describe('buildAssignments — valid player counts', () => {
   // Test every supported player count with a script large enough to satisfy requirements
-  const cases = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+  const cases = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
 
   test.each(cases)('%d players: assigns correct team composition', (n) => {
     const comp = TEAM_COMPOSITION[n];
@@ -75,6 +80,7 @@ describe('buildAssignments — valid player counts', () => {
       outsider:  comp.outsider  + 2,
       minion:    comp.minion    + 2,
       demon:     comp.demon     + 1,
+      traveller: (comp.traveller || 0) + 2,
     });
     const players = makePlayers(n);
 
@@ -93,6 +99,7 @@ describe('buildAssignments — valid player counts', () => {
     expect(teams.outsider  || 0).toBe(comp.outsider);
     expect(teams.minion    || 0).toBe(comp.minion);
     expect(teams.demon     || 0).toBe(comp.demon);
+    expect(teams.traveller || 0).toBe(comp.traveller || 0);
   });
 
   test('each player receives a unique character', () => {
@@ -119,17 +126,33 @@ describe('buildAssignments — valid player counts', () => {
 describe('buildAssignments — error cases', () => {
   test('returns error for 0 players', () => {
     const { error } = buildAssignments([], makeScript({ townsfolk: 5, minion: 1, demon: 1 }));
-    expect(error).toMatch(/need 5-15/i);
+    expect(error).toMatch(/need 5-20/i);
   });
 
   test('returns error for 4 players', () => {
     const { error } = buildAssignments(makePlayers(4), makeScript({ townsfolk: 5, minion: 1, demon: 1 }));
-    expect(error).toMatch(/need 5-15/i);
+    expect(error).toMatch(/need 5-20/i);
   });
 
-  test('returns error for 16 players', () => {
-    const { error } = buildAssignments(makePlayers(16), makeScript({ townsfolk: 20, minion: 5, demon: 2 }));
-    expect(error).toMatch(/need 5-15/i);
+  test('returns error for 21 players', () => {
+    const { error } = buildAssignments(makePlayers(21), makeScript({ townsfolk: 20, outsider: 5, minion: 5, demon: 2, traveller: 10 }));
+    expect(error).toMatch(/need 5-20/i);
+  });
+
+  test('returns error when script lacks enough travellers', () => {
+    const script = makeScript({ townsfolk: 12, outsider: 3, minion: 4, demon: 2, traveller: 2 });
+    const { assignments, error } = buildAssignments(makePlayers(18), script);
+    expect(assignments).toBeNull();
+    expect(error).toBe('Script has 2 traveller(s) but 3 needed for 18 players.');
+  });
+
+  test('draws distinct travellers from the script for 16+ players', () => {
+    const script = makeScript({ townsfolk: 12, outsider: 3, minion: 4, demon: 2, traveller: 8 });
+    const { assignments, error } = buildAssignments(makePlayers(20), script);
+    expect(error).toBeNull();
+    const trs = assignments.filter(a => a.character.team === 'traveller').map(a => a.character.id);
+    expect(trs).toHaveLength(5);
+    expect(new Set(trs).size).toBe(5);
   });
 
   test('returns error when script lacks enough townsfolk', () => {
