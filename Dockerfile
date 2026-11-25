@@ -1,43 +1,36 @@
 # Stage 1: Build the React client
-FROM node:20-alpine AS client-builder
+FROM node:22.23.5-alpine AS client-builder
 
 WORKDIR /app/client
 
-# Copy client package files
 COPY client/package*.json ./
-
-# Install dependencies
 RUN npm ci
 
-# Copy client source
 COPY client/src ./src
 COPY client/index.html ./
 COPY client/vite.config.js ./
 COPY client/eslint.config.js ./
 COPY client/public ./public
 
-# Build the client
 RUN npm run build
 
-# Stage 2: Build the final image with server and client
-FROM node:20-alpine
+# Stage 2: Final image with server and built client
+FROM node:22.23.5-alpine
 
+ENV NODE_ENV=production
 WORKDIR /app
 
-# Copy server package files
-COPY server/package*.json ./
+COPY --chown=node:node server/package*.json ./
+RUN npm ci --omit=dev && npm cache clean --force && chown -R node:node /app
 
-# Install server dependencies (production only)
-RUN npm ci --only=production
+COPY --chown=node:node server/*.js ./
+COPY --from=client-builder --chown=node:node /app/client/dist ./public
 
-# Copy server source
-COPY server/*.js ./
+USER node
 
-# Copy built client files from stage 1
-COPY --from=client-builder /app/client/dist ./public
-
-# Expose the port
 EXPOSE 3001
 
-# Start the server
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -q --spider http://127.0.0.1:3001/ || exit 1
+
 CMD ["node", "server.js"]
