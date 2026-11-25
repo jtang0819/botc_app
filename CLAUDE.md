@@ -65,7 +65,14 @@ Open two terminal windows and run the above commands in each.
 ```bash
 cd server && npm test
 ```
-Tests are in `server/tests/*.test.js`. Jest is configured with 15-second timeout.
+Tests are in `server/tests/*.test.js`. Jest is configured with 15-second timeout. Integration tests use the real `createServer()` factory from `server/app.js`.
+
+**Run end-to-end evals:**
+```bash
+cd server && npm run eval            # all scenarios
+cd server && npm run eval -- names   # one scenario
+```
+Evals live in `server/evals/`. Each scenario spawns the real `node server.js` on a random port (never 3001) and drives it with socket.io clients: happy path, abuse/crash resistance, rate limits, spoofed X-Forwarded-For, lobby cleanup, HTTP headers. Every phase of work must add tests and evals and keep both green.
 
 **Lint client code:**
 ```bash

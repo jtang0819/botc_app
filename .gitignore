@@ -6,3 +6,4 @@ server/public/
 .env
 .env.*
 coverage/
+server/evals/last-report.json
