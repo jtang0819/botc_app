@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import rolesData from './roles.json';
+import { parseScript } from './scriptParser';
 
 const teamColor = (team) => {
   switch (team) {
@@ -39,53 +40,7 @@ export default function StorytellerView({ socket, goBack }) {
       reader.onload = (event) => {
         try {
           const rawJson = JSON.parse(event.target.result);
-          let parsedScript = { scriptName: "Custom Script", characters: [] };
-
-          const formatName = (id) => id.replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, str => str.toUpperCase()).trim();
-
-          const enrichCharacter = (id) => {
-            const role = rolesData.find(r => r.id === id);
-            if (role) {
-              return { id, name: role.name, team: role.team };
-            }
-            return { id, name: formatName(id), team: 'Unknown' };
-          };
-
-          if (Array.isArray(rawJson)) {
-            rawJson.forEach(item => {
-              if (item.id === '_meta') {
-                parsedScript.scriptName = item.name || "Custom Script";
-              } else if (typeof item === 'string') {
-                parsedScript.characters.push(enrichCharacter(item));
-              } else if (item.id) {
-                const enriched = enrichCharacter(item.id);
-                parsedScript.characters.push({
-                  id: item.id,
-                  name: item.name || enriched.name,
-                  team: item.team || enriched.team
-                });
-              }
-            });
-          } else if (rawJson.characters) {
-            parsedScript.characters = rawJson.characters.map(c => {
-              const enriched = enrichCharacter(c.id);
-              return { id: c.id, name: c.name || enriched.name, team: c.team || enriched.team };
-            });
-            parsedScript.scriptName = rawJson.scriptName || "Custom Script";
-          } else {
-            throw new Error("Unrecognized format");
-          }
-
-          // Scripts usually have no Travellers; 16+ player games need them,
-          // so append all known Travellers (capped at the server's 100-character limit).
-          if (!parsedScript.characters.some(ch => ch.team === 'traveller')) {
-            const travellers = rolesData
-              .filter(r => r.team === 'traveller')
-              .map(r => ({ id: r.id, name: r.name, team: r.team }));
-            const room = Math.max(0, 100 - parsedScript.characters.length);
-            parsedScript.characters.push(...travellers.slice(0, room));
-          }
-
+          const parsedScript = parseScript(rawJson, rolesData);
           setScript(parsedScript);
         } catch {
           alert('Invalid Script JSON');
