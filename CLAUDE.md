@@ -65,7 +65,14 @@ Open two terminal windows and run the above commands in each.
 ```bash
 cd server && npm test
 ```
-Tests are in `server/tests/*.test.js`. Jest is configured with 15-second timeout.
+Tests are in `server/tests/*.test.js`. Jest is configured with 15-second timeout. Integration tests use the real `createServer()` factory from `server/app.js`.
+
+**Run end-to-end evals:**
+```bash
+cd server && npm run eval            # all scenarios
+cd server && npm run eval -- names   # one scenario
+```
+Evals live in `server/evals/`. Each scenario spawns the real `node server.js` on a random port (never 3001) and drives it with socket.io clients: happy path, abuse/crash resistance, rate limits, spoofed X-Forwarded-For, lobby cleanup, HTTP headers. Every phase of work must add tests and evals and keep both green.
 
 **Lint client code:**
 ```bash
@@ -118,10 +125,12 @@ The server emits and listens to game events. Key event flows:
    - Storyteller emits `start_game`
    - Server calls `buildAssignments()` from `gameLogic.js`
    - Server sends `receive_character` to each player with their assigned role
+4. **Rejoin / grace period:** `room_created` and `join_success` include a `token`. After a drop (phone lock, Wi-Fi blip) the client emits `rejoin { roomCode, token }` from its new socket; the server replies `rejoin_success` (storyteller: `{ role, roomCode, players, assignments|null }`; player: `{ role, roomCode, script, character|null }`) or `rejoin_failed { reason }`. In a waiting room a disconnected member is kept for `reconnectGraceMs` (env `RECONNECT_GRACE_MS`, default 5 min) before removal (a storyteller timeout closes the room); in a playing room they are only marked disconnected until the TTL sweep. `players_updated` is `[{ id, name, connected }]`.
+5. **Leaving / closing:** `leave_room {}` is always acked with `left_room {}` (storyteller deletes the room; waiting-room player is removed; playing-room player is kept, marked disconnected). Rooms ending (storyteller left, expired, replaced, or seat opened on another device) send `room_closed { reason }`, not `error`.
 
 ### Game Logic
 
-- **TEAM_COMPOSITION:** Predefined team breakdowns for player counts 5–15
+- **TEAM_COMPOSITION:** Predefined team breakdowns for player counts 5–20 (travellers for 16+)
 - **buildAssignments():** Randomly shuffles characters and assigns them to players based on team composition
 - **shuffle():** Utility for Fisher-Yates shuffling
 

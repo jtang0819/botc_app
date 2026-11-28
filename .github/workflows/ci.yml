@@ -5,50 +5,176 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
-  test:
-    name: Server Tests
+  client:
+    name: Client (lint, test, build)
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: client
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: '20'
-          cache: 'npm'
-          cache-dependency-path: server/package-lock.json
-
-      - name: Install server dependencies
-        working-directory: server
-        run: npm ci
-
-      - name: Run unit and integration tests
-        working-directory: server
-        run: npm test
-
-  lint:
-    name: Client Lint
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: 'npm'
+          node-version: '22'
+          cache: npm
           cache-dependency-path: client/package-lock.json
 
-      - name: Install client dependencies
-        working-directory: client
+      - name: Install dependencies
         run: npm ci
 
       - name: Lint
-        working-directory: client
         run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload client build
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-dist
+          path: client/dist
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload client coverage
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-coverage
+          path: client/coverage
+          if-no-files-found: ignore
+          retention-days: 7
+
+  server:
+    name: Server (tests, coverage, evals, audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: client
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download client build (served by the evals' real server)
+        uses: actions/download-artifact@v8
+        with:
+          name: client-dist
+          path: server/public
+
+      - name: Unit and integration tests
+        run: npm test
+
+      - name: Coverage
+        run: npm run test:coverage
+
+      - name: End-to-end evals
+        run: npm run eval
+
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Deploy script tests
+        working-directory: ${{ github.workspace }}
+        run: bash deploy/test/run-tests.sh
+
+      - name: Upload server coverage
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: server-coverage
+          path: server/coverage
+          if-no-files-found: ignore
+          retention-days: 7
+
+  docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [server, client]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: botc-ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run hardened container
+        run: |
+          docker run -d --name botc-ci \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --memory 256m --pids-limit 100 \
+            -e NODE_ENV=production \
+            -e ALLOWED_ORIGINS=https://botc.tangwalksdogs.com \
+            -p 127.0.0.1:3001:3001 \
+            botc-ci
+
+      - name: Wait for healthy
+        run: |
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' botc-ci)
+            echo "health: $status"
+            [ "$status" = healthy ] && exit 0
+            [ "$status" = unhealthy ] && break
+            sleep 2
+          done
+          echo "container did not become healthy"
+          exit 1
+
+      - name: Smoke test
+        run: |
+          curl -sS -D headers.txt -o body.html -w 'status=%{http_code}\n' http://127.0.0.1:3001/ | tee status.txt
+          grep -q 'status=200' status.txt
+          grep -qi '^content-security-policy:' headers.txt
+          grep -qi '<div id="root"' body.html
+
+      - name: Socket.io handshake
+        run: |
+          # Same-host Origin is accepted by allowRequest even though ALLOWED_ORIGINS lists only the prod domain.
+          code=$(curl -sS -H 'Origin: http://127.0.0.1:3001' -o handshake.txt -w '%{http_code}' \
+            'http://127.0.0.1:3001/socket.io/?EIO=4&transport=polling')
+          echo "status=$code"
+          cat handshake.txt; echo
+          [ "$code" = 200 ]
+          head -c 2 handshake.txt | grep -q '^0{'
+
+      - name: Container logs
+        if: failure()
+        run: docker logs botc-ci || true
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f botc-ci || true

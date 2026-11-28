@@ -1,4 +1,5 @@
-// BotC team composition by player count (5-15 players)
+// BotC team composition by player count (5-20 players).
+// 16-20 players use the 15-player base setup plus (n-15) Travellers.
 const TEAM_COMPOSITION = {
   5:  { townsfolk: 3, outsider: 0, minion: 1, demon: 1 },
   6:  { townsfolk: 3, outsider: 1, minion: 1, demon: 1 },
@@ -12,6 +13,10 @@ const TEAM_COMPOSITION = {
   14: { townsfolk: 9, outsider: 1, minion: 3, demon: 1 },
   15: { townsfolk: 9, outsider: 2, minion: 3, demon: 1 },
 };
+
+for (let n = 16; n <= 20; n++) {
+  TEAM_COMPOSITION[n] = { ...TEAM_COMPOSITION[15], traveller: n - 15 };
+}
 
 // Fisher-Yates shuffle — returns a new shuffled array
 function shuffle(array) {
@@ -35,7 +40,7 @@ function buildAssignments(playerIds, scriptCharacters) {
   const composition = TEAM_COMPOSITION[playerCount];
 
   if (!composition) {
-    return { assignments: null, error: `Cannot start with ${playerCount} players. Need 5-15.` };
+    return { assignments: null, error: `Cannot start with ${playerCount} players. Need 5-20.` };
   }
 
   const pools = {
@@ -43,6 +48,7 @@ function buildAssignments(playerIds, scriptCharacters) {
     outsider:  shuffle(scriptCharacters.filter(c => c.team === 'outsider')),
     minion:    shuffle(scriptCharacters.filter(c => c.team === 'minion')),
     demon:     shuffle(scriptCharacters.filter(c => c.team === 'demon')),
+    traveller: shuffle(scriptCharacters.filter(c => c.team === 'traveller')),
   };
 
   for (const [team, needed] of Object.entries(composition)) {
@@ -59,6 +65,7 @@ function buildAssignments(playerIds, scriptCharacters) {
     ...pools.outsider.slice(0, composition.outsider),
     ...pools.minion.slice(0, composition.minion),
     ...pools.demon.slice(0, composition.demon),
+    ...pools.traveller.slice(0, composition.traveller || 0),
   ];
 
   const shuffledChars = shuffle(selected);

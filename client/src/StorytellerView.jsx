@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import rolesData from './roles.json';
+import { parseScript } from './scriptParser';
+import { getSession, saveSession, clearSession } from './session';
 
 const teamColor = (team) => {
   switch (team) {
@@ -7,6 +9,7 @@ const teamColor = (team) => {
     case 'outsider':  return 'text-cyan-400';
     case 'minion':    return 'text-yellow-400';
     case 'demon':     return 'text-red-500';
+    case 'traveller': return 'text-purple-400';
     default:          return 'text-gray-400';
   }
 };
@@ -19,18 +22,68 @@ export default function StorytellerView({ socket, goBack }) {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    socket.on('room_created', (data) => setRoomCode(data.roomCode));
-    socket.on('players_updated', (updatedPlayers) => setPlayers(updatedPlayers));
-    socket.on('game_started', (data) => setGameAssignments(data.assignments));
-    socket.on('error', (msg) => setError(msg));
+    const sendRejoin = () => {
+      const session = getSession();
+      if (session && session.role === 'storyteller') {
+        socket.emit('rejoin', { roomCode: session.roomCode, token: session.token });
+      }
+    };
+    const onConnect = () => sendRejoin();
+    const onRoomCreated = (data) => {
+      if (data?.token) saveSession({ role: 'storyteller', roomCode: data.roomCode, token: data.token });
+      setError('');
+      setRoomCode(data.roomCode);
+    };
+    const onRejoinSuccess = (data) => {
+      setError('');
+      setRoomCode(data.roomCode);
+      setPlayers(data.players || []);
+      setGameAssignments(data.assignments || null);
+    };
+    const resetToUpload = (data) => {
+      clearSession();
+      setRoomCode(null);
+      setPlayers([]);
+      setScript(null);
+      setGameAssignments(null);
+      setError(data?.reason || 'Disconnected from room');
+    };
+    const onPlayers = (updatedPlayers) => setPlayers(updatedPlayers);
+    const onGameStarted = (data) => setGameAssignments(data.assignments);
+    const onError = (msg) => setError(msg);
+
+    socket.on('connect', onConnect);
+    socket.on('room_created', onRoomCreated);
+    socket.on('rejoin_success', onRejoinSuccess);
+    socket.on('rejoin_failed', resetToUpload);
+    socket.on('room_closed', resetToUpload);
+    socket.on('players_updated', onPlayers);
+    socket.on('game_started', onGameStarted);
+    socket.on('error', onError);
+
+    if (socket.connected) sendRejoin();
 
     return () => {
-      socket.off('room_created');
-      socket.off('players_updated');
-      socket.off('game_started');
-      socket.off('error');
+      socket.off('connect', onConnect);
+      socket.off('room_created', onRoomCreated);
+      socket.off('rejoin_success', onRejoinSuccess);
+      socket.off('rejoin_failed', resetToUpload);
+      socket.off('room_closed', resetToUpload);
+      socket.off('players_updated', onPlayers);
+      socket.off('game_started', onGameStarted);
+      socket.off('error', onError);
     };
   }, [socket]);
+
+  const closeRoom = () => {
+    socket.emit('leave_room', {});
+    clearSession();
+    setRoomCode(null);
+    setPlayers([]);
+    setScript(null);
+    setGameAssignments(null);
+    setError('');
+  };
 
   const handleFileUpload = (e) => {
     const file = e.target.files[0];
@@ -39,43 +92,7 @@ export default function StorytellerView({ socket, goBack }) {
       reader.onload = (event) => {
         try {
           const rawJson = JSON.parse(event.target.result);
-          let parsedScript = { scriptName: "Custom Script", characters: [] };
-
-          const formatName = (id) => id.replace(/_/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, str => str.toUpperCase()).trim();
-
-          const enrichCharacter = (id) => {
-            const role = rolesData.find(r => r.id === id);
-            if (role) {
-              return { id, name: role.name, team: role.team };
-            }
-            return { id, name: formatName(id), team: 'Unknown' };
-          };
-
-          if (Array.isArray(rawJson)) {
-            rawJson.forEach(item => {
-              if (item.id === '_meta') {
-                parsedScript.scriptName = item.name || "Custom Script";
-              } else if (typeof item === 'string') {
-                parsedScript.characters.push(enrichCharacter(item));
-              } else if (item.id) {
-                const enriched = enrichCharacter(item.id);
-                parsedScript.characters.push({
-                  id: item.id,
-                  name: item.name || enriched.name,
-                  team: item.team || enriched.team
-                });
-              }
-            });
-          } else if (rawJson.characters) {
-            parsedScript.characters = rawJson.characters.map(c => {
-              const enriched = enrichCharacter(c.id);
-              return { id: c.id, name: c.name || enriched.name, team: c.team || enriched.team };
-            });
-            parsedScript.scriptName = rawJson.scriptName || "Custom Script";
-          } else {
-            throw new Error("Unrecognized format");
-          }
-
+          const parsedScript = parseScript(rawJson, rolesData);
           setScript(parsedScript);
         } catch {
           alert('Invalid Script JSON');
@@ -103,6 +120,8 @@ export default function StorytellerView({ socket, goBack }) {
         <h2 className="text-2xl font-bold mb-2 text-red-500">Game In Progress</h2>
         <p className="text-gray-400 mb-6 font-mono">Room: {roomCode}</p>
 
+        {error && <p className="text-red-500 mb-4 text-center">{error}</p>}
+
         <div className="w-full flex flex-col gap-2">
           {gameAssignments.map((a, i) => (
             <div key={i} className="bg-gray-800 p-3 rounded flex justify-between items-center border border-gray-700">
@@ -113,6 +132,8 @@ export default function StorytellerView({ socket, goBack }) {
             </div>
           ))}
         </div>
+
+        <button onClick={closeRoom} className="mt-8 text-sm text-gray-400 underline">Close room</button>
       </div>
     );
   }
@@ -123,6 +144,7 @@ export default function StorytellerView({ socket, goBack }) {
       <div className="flex flex-col items-center justify-center min-h-screen p-4 text-white">
         <button onClick={goBack} className="mb-4 text-gray-400 absolute top-4 left-4">← Back</button>
         <h2 className="text-2xl mb-4">Upload Script to Start</h2>
+        {error && <p className="text-red-500 mb-4 text-center">{error}</p>}
         <input type="file" accept=".json" onChange={handleFileUpload} className="mb-4" />
 
         {script ? (
@@ -153,12 +175,16 @@ export default function StorytellerView({ socket, goBack }) {
       </div>
 
       <h3 className="text-xl w-full text-left mb-2">
-        Players ({players.length} joined — need 5-15)
+        Players ({players.length} joined — need 5-20)
       </h3>
       <div className="w-full flex flex-col gap-3 mb-8">
         {players.map(p => (
-          <div key={p.id} className="bg-gray-800 p-3 rounded border border-gray-700">
+          <div
+            key={p.id}
+            className={`bg-gray-800 p-3 rounded border border-gray-700 ${p.connected === false ? 'opacity-50' : ''}`}
+          >
             <span>{p.name}</span>
+            {p.connected === false && <span className="ml-2 text-sm text-gray-400">(reconnecting…)</span>}
           </div>
         ))}
         {players.length === 0 && <p className="text-gray-500 text-center py-4">Waiting for players...</p>}
@@ -168,11 +194,13 @@ export default function StorytellerView({ socket, goBack }) {
 
       <button
         onClick={startGame}
-        disabled={players.length < 5 || players.length > 15}
+        disabled={players.length < 5 || players.length > 20}
         className="bg-red-700 hover:bg-red-600 disabled:opacity-50 disabled:cursor-not-allowed text-white w-full py-3 rounded-lg text-lg font-bold transition-colors"
       >
         Start Game ({players.length} players)
       </button>
+
+      <button onClick={closeRoom} className="mt-6 text-sm text-gray-400 underline">Close room</button>
     </div>
   );
 }
