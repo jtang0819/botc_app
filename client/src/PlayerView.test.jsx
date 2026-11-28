@@ -4,9 +4,10 @@ import userEvent from '@testing-library/user-event'
 import { createFakeSocket } from './test/fakeSocket'
 import rolesData from './roles.json'
 import PlayerView from './PlayerView'
+import { getSession, saveSession } from './session'
 
-const setup = () => {
-  const socket = createFakeSocket()
+const setup = ({ connected = false } = {}) => {
+  const socket = createFakeSocket({ connected })
   const goBack = vi.fn()
   const utils = render(<PlayerView socket={socket} goBack={goBack} />)
   return { socket, goBack, ...utils }
@@ -84,13 +85,109 @@ describe('PlayerView', () => {
     expect(screen.getByText('Room not found')).toBeInTheDocument()
   })
 
-  it('registers listeners and removes them on unmount', () => {
+  it('registers listeners and removes only its own handlers on unmount', () => {
     const { socket, unmount } = setup()
-    for (const e of ['join_success', 'receive_character', 'error']) expect(socket.listenerCount(e)).toBe(1)
+    const events = ['connect', 'join_success', 'rejoin_success', 'rejoin_failed', 'room_closed', 'receive_character', 'error']
+    const other = vi.fn()
+    socket.on('error', other)
+    events.forEach((e) => expect(socket.listenerCount(e)).toBeGreaterThanOrEqual(1))
     unmount()
-    for (const e of ['join_success', 'receive_character', 'error']) {
-      expect(socket.off).toHaveBeenCalledWith(e)
-      expect(socket.listenerCount(e)).toBe(0)
-    }
+    events.forEach((e) => expect(socket.listenerCount(e)).toBe(e === 'error' ? 1 : 0))
+    socket.receive('error', 'x')
+    expect(other).toHaveBeenCalledWith('x')
+    socket.off.mock.calls.forEach(([, fn]) => expect(typeof fn).toBe('function'))
+  })
+
+  it('saves the token on join_success', () => {
+    const { socket } = setup()
+    act(() => socket.receive('join_success', { roomCode: 'ABCDE', script: {}, token: 'tok' }))
+    expect(getSession()).toEqual({ role: 'player', roomCode: 'ABCDE', token: 'tok' })
+  })
+
+  it('does not rejoin without a session', () => {
+    const { socket } = setup({ connected: true })
+    act(() => socket.receive('connect'))
+    expect(socket.emit).not.toHaveBeenCalled()
+  })
+
+  it('ignores a storyteller session', () => {
+    saveSession({ role: 'storyteller', roomCode: 'ABCDE', token: 't' })
+    const { socket } = setup({ connected: true })
+    expect(socket.emit).not.toHaveBeenCalled()
+  })
+
+  it('emits rejoin on mount when connected and on every connect', () => {
+    saveSession({ role: 'player', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    expect(socket.emit).toHaveBeenCalledWith('rejoin', { roomCode: 'ABCDE', token: 'tok' })
+    expect(socket.emit).toHaveBeenCalledTimes(1)
+    act(() => socket.connect())
+    expect(socket.emit).toHaveBeenCalledTimes(2)
+  })
+
+  it('emits rejoin on connect when not yet connected at mount', () => {
+    saveSession({ role: 'player', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: false })
+    expect(socket.emit).not.toHaveBeenCalled()
+    act(() => socket.connect())
+    expect(socket.emit).toHaveBeenCalledWith('rejoin', { roomCode: 'ABCDE', token: 'tok' })
+  })
+
+  it('rejoin_success restores the waiting state', () => {
+    saveSession({ role: 'player', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    act(() => socket.receive('rejoin_success', { role: 'player', roomCode: 'ABCDE', script: {}, character: null }))
+    expect(screen.getByText('You are in the room!')).toBeInTheDocument()
+  })
+
+  it('rejoin_success restores the character', () => {
+    saveSession({ role: 'player', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    act(() =>
+      socket.receive('rejoin_success', {
+        role: 'player', roomCode: 'ABCDE', script: {}, character: { id: 'imp', name: 'Imp', team: 'demon' },
+      }),
+    )
+    expect(screen.getByRole('heading', { name: 'Imp' })).toBeInTheDocument()
+  })
+
+  it.each(['rejoin_failed', 'room_closed'])('%s resets to the join form, clears the session and shows the reason', (evt) => {
+    saveSession({ role: 'player', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    act(() => socket.receive('join_success', {}))
+    act(() => socket.receive('receive_character', { character: { id: 'imp', name: 'Imp', team: 'demon' } }))
+    act(() => socket.receive(evt, { reason: 'Room expired' }))
+    expect(screen.getByRole('heading', { name: 'Join Game' })).toBeInTheDocument()
+    expect(screen.getByText('Room expired')).toBeInTheDocument()
+    expect(getSession()).toBeNull()
+  })
+
+  it('shows errors in the waiting and character states', () => {
+    const { socket } = setup()
+    act(() => socket.receive('join_success', {}))
+    act(() => socket.receive('error', 'Something odd'))
+    expect(screen.getByText('Something odd')).toBeInTheDocument()
+    act(() => socket.receive('receive_character', { character: { id: 'imp', name: 'Imp', team: 'demon' } }))
+    expect(screen.getByText('Something odd')).toBeInTheDocument()
+  })
+
+  it('Leave room emits leave_room, clears the session and returns to the join form', async () => {
+    const user = userEvent.setup()
+    const { socket } = setup()
+    act(() => socket.receive('join_success', { roomCode: 'ABCDE', token: 'tok' }))
+    await user.click(screen.getByRole('button', { name: 'Leave room' }))
+    expect(socket.emit).toHaveBeenCalledWith('leave_room', {})
+    expect(getSession()).toBeNull()
+    expect(screen.getByPlaceholderText('Your Name')).toBeInTheDocument()
+  })
+
+  it('clears the error when the join form is resubmitted', async () => {
+    const user = userEvent.setup()
+    const { socket } = setup()
+    act(() => socket.receive('error', 'Room not found'))
+    await user.type(screen.getByPlaceholderText(/Room Code/), 'abcde')
+    await user.type(screen.getByPlaceholderText('Your Name'), 'Al')
+    await user.click(screen.getByRole('button', { name: 'Join' }))
+    expect(screen.queryByText('Room not found')).not.toBeInTheDocument()
   })
 })

@@ -2,10 +2,11 @@ import { vi } from 'vitest'
 
 // Minimal socket.io-client stand-in: event emitter with spies.
 // Mirrors socket.io semantics: off(event) with no handler removes all handlers.
-export function createFakeSocket() {
+export function createFakeSocket({ connected = false } = {}) {
   const handlers = new Map()
   const socket = {
     handlers,
+    connected,
     on: vi.fn((event, fn) => {
       if (!handlers.has(event)) handlers.set(event, new Set())
       handlers.get(event).add(fn)
@@ -18,6 +19,11 @@ export function createFakeSocket() {
       return socket
     }),
     emit: vi.fn(),
+    // test helper: simulate a (re)connect
+    connect() {
+      socket.connected = true
+      socket.receive('connect')
+    },
     // test helper: simulate a server -> client event
     receive(event, ...args) {
       ;[...(handlers.get(event) || [])].forEach((fn) => fn(...args))

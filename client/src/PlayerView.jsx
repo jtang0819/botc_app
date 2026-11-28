@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import rolesData from './roles.json';
+import { getSession, saveSession, clearSession } from './session';
 
 export default function PlayerView({ socket, goBack }) {
   const [roomCode, setRoomCode] = useState('');
@@ -9,19 +10,64 @@ export default function PlayerView({ socket, goBack }) {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    socket.on('join_success', () => setIsJoined(true));
-    socket.on('receive_character', (data) => setCharacter(data.character));
-    socket.on('error', (msg) => setError(msg));
+    const sendRejoin = () => {
+      const session = getSession();
+      if (session && session.role === 'player') {
+        socket.emit('rejoin', { roomCode: session.roomCode, token: session.token });
+      }
+    };
+    const onConnect = () => sendRejoin();
+    const onJoinSuccess = (data) => {
+      if (data?.token) saveSession({ role: 'player', roomCode: data.roomCode, token: data.token });
+      setError('');
+      setIsJoined(true);
+    };
+    const onRejoinSuccess = (data) => {
+      setError('');
+      setIsJoined(true);
+      setCharacter(data?.character || null);
+    };
+    const resetToJoin = (data) => {
+      clearSession();
+      setIsJoined(false);
+      setCharacter(null);
+      setError(data?.reason || 'Disconnected from room');
+    };
+    const onCharacter = (data) => setCharacter(data.character);
+    const onError = (msg) => setError(msg);
+
+    socket.on('connect', onConnect);
+    socket.on('join_success', onJoinSuccess);
+    socket.on('rejoin_success', onRejoinSuccess);
+    socket.on('rejoin_failed', resetToJoin);
+    socket.on('room_closed', resetToJoin);
+    socket.on('receive_character', onCharacter);
+    socket.on('error', onError);
+
+    if (socket.connected) sendRejoin();
 
     return () => {
-      socket.off('join_success');
-      socket.off('receive_character');
-      socket.off('error');
+      socket.off('connect', onConnect);
+      socket.off('join_success', onJoinSuccess);
+      socket.off('rejoin_success', onRejoinSuccess);
+      socket.off('rejoin_failed', resetToJoin);
+      socket.off('room_closed', resetToJoin);
+      socket.off('receive_character', onCharacter);
+      socket.off('error', onError);
     };
   }, [socket]);
 
+  const leaveRoom = () => {
+    socket.emit('leave_room', {});
+    clearSession();
+    setIsJoined(false);
+    setCharacter(null);
+    setError('');
+  };
+
   const joinRoom = (e) => {
     e.preventDefault();
+    setError('');
     if (roomCode && playerName) {
       socket.emit('join_room', { roomCode: roomCode.toUpperCase(), playerName });
     }
@@ -60,6 +106,7 @@ export default function PlayerView({ socket, goBack }) {
           </a>
         )}
 
+        {error && <p className="text-red-500 mt-4 text-center">{error}</p>}
         <p className="mt-12 text-sm text-gray-500 font-mono">Do not show this to anyone.</p>
       </div>
     );
@@ -72,6 +119,8 @@ export default function PlayerView({ socket, goBack }) {
         <div className="animate-pulse w-16 h-16 bg-red-900 rounded-full mb-6"></div>
         <h2 className="text-2xl font-bold mb-2">You are in the room!</h2>
         <p className="text-gray-400">Waiting for the Storyteller to start the game...</p>
+        {error && <p className="text-red-500 mt-4 text-center">{error}</p>}
+        <button onClick={leaveRoom} className="mt-8 text-sm text-gray-400 underline">Leave room</button>
       </div>
     );
   }

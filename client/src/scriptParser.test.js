@@ -129,3 +129,18 @@ describe('garbage input', () => {
     expect(() => parseScript([null], rolesData)).toThrow()
   })
 })
+
+describe('parseScript dedupe', () => {
+  it('keeps the first occurrence of duplicate ids (array form)', () => {
+    const r = parseScript(['imp', { id: 'imp', name: 'Second' }, 'washerwoman', 'imp'], rolesData)
+    const ids = r.characters.map((c) => c.id)
+    expect(ids.filter((i) => i === 'imp')).toHaveLength(1)
+    expect(r.characters.find((c) => c.id === 'imp').name).toBe('Imp')
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('dedupes the object form too', () => {
+    const r = parseScript({ characters: [{ id: 'imp' }, { id: 'imp' }] }, rolesData)
+    expect(r.characters.filter((c) => c.id === 'imp')).toHaveLength(1)
+  })
+})

@@ -1,4 +1,6 @@
-const { validateScript, validateName, isPlainObject, ROOM_CODE_RE } = require('../app');
+const {
+  validateScript, validateName, isPlainObject, isTrustedProxyAddr, clientIp, ROOM_CODE_RE,
+} = require('../app');
 const { TEAM_COMPOSITION, shuffle, buildAssignments } = require('../gameLogic');
 
 const char = (over = {}) => ({ id: 'washerwoman', name: 'Washerwoman', team: 'townsfolk', ...over });
@@ -255,5 +257,46 @@ describe('buildAssignments (extra)', () => {
     const before = JSON.stringify(TEAM_COMPOSITION);
     buildAssignments(Array.from({ length: 18 }, (_, i) => `p${i}`), bigScript);
     expect(JSON.stringify(TEAM_COMPOSITION)).toBe(before);
+  });
+});
+
+describe('hardening validators', () => {
+  test('duplicate character ids rejected', () => {
+    const r = validateScript({ characters: [
+      { id: 'a', name: 'A', team: 'townsfolk' }, { id: 'a', name: 'A2', team: 'minion' },
+    ] });
+    expect(r.error).toBe('Duplicate character in script.');
+  });
+
+  test.each(['a\u200bb', 'a\u202eb', 'a\u2028b', 'a\u2029b', 'a\ufeffb'])('rejects invisible/format chars %j', (n) => {
+    expect(validateName(n).error).toBe('Invalid name.');
+  });
+
+  test.each([
+    ['127.0.0.1', true], ['127.5.6.7', true], ['::1', true], ['::ffff:127.0.0.1', true],
+    ['10.1.2.3', true], ['172.16.0.1', true], ['172.31.255.255', true], ['172.18.0.1', true],
+    ['192.168.1.5', true], ['169.254.1.1', true], ['::ffff:172.18.0.1', true], ['::ffff:ac12:1', true],
+    ['fc00::1', true], ['fd12:3456::1', true], ['fe80::1', true], ['fe80::1%eth0', true],
+    ['172.15.0.1', false], ['172.32.0.1', false], ['8.8.8.8', false], ['198.18.0.1', false],
+    ['::ffff:8.8.8.8', false], ['2001:db8::1', false], ['::', false], ['fec0::1', false],
+    ['', false], [undefined, false], ['not-an-ip', false],
+  ])('isTrustedProxyAddr(%j) = %s', (addr, expected) => {
+    expect(isTrustedProxyAddr(addr)).toBe(expected);
+  });
+});
+
+describe('clientIp', () => {
+  const h = (address, xff) => ({ address, headers: xff === undefined ? {} : { 'x-forwarded-for': xff } });
+  test('trusted peer uses last XFF hop', () => {
+    expect(clientIp(h('172.18.0.1', '6.6.6.6, 9.9.9.9'))).toBe('9.9.9.9');
+    expect(clientIp(h('::ffff:127.0.0.1', '9.9.9.9'))).toBe('9.9.9.9');
+  });
+  test('public peer ignores XFF', () => {
+    expect(clientIp(h('203.0.113.7', '9.9.9.9'))).toBe('203.0.113.7');
+  });
+  test('trusted peer without XFF, or missing address', () => {
+    expect(clientIp(h('127.0.0.1'))).toBe('127.0.0.1');
+    expect(clientIp(h('127.0.0.1', ' , '))).toBe('127.0.0.1');
+    expect(clientIp({ headers: {} })).toBe('unknown');
   });
 });

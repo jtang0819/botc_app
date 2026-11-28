@@ -49,6 +49,14 @@ export function parseScript(rawJson, rolesData = defaultRoles) {
     throw new Error('Unrecognized format');
   }
 
+  // The server rejects duplicate ids: keep the first occurrence of each.
+  const seen = new Set();
+  parsedScript.characters = parsedScript.characters.filter((ch) => {
+    if (seen.has(ch.id)) return false;
+    seen.add(ch.id);
+    return true;
+  });
+
   // Scripts usually have no Travellers; 16+ player games need them,
   // so append all known Travellers (capped at the server's 100-character limit).
   if (!parsedScript.characters.some((ch) => ch.team === 'traveller')) {

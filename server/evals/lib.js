@@ -30,7 +30,7 @@ function freePort() {
 async function startServer() {
   const port = await freePort();
   assert(port !== 3001, 'refusing port 3001');
-  const env = { ...process.env, PORT: String(port), NODE_ENV: 'production' };
+  const env = { ...process.env, PORT: String(port), NODE_ENV: 'production', RECONNECT_GRACE_MS: '800' };
   delete env.ALLOWED_ORIGINS;
   const child = spawn(process.execPath, [SERVER_JS], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   const srv = { port, child, out: '', err: '', exited: false, exitInfo: null, sockets: new Set() };
@@ -136,14 +136,34 @@ function withTravellers(script) {
 async function createRoom(srv, script, opts) {
   const st = await connect(srv, opts);
   st.emit('create_room', script);
-  const { roomCode } = await waitEvent(st, 'room_created');
-  return { st, roomCode };
+  const { roomCode, token } = await waitEvent(st, 'room_created');
+  st.token = token;
+  return { st, roomCode, token };
+}
+
+// Reconnect as a brand-new socket and try to rejoin with a token.
+// Resolves { sock, ok, data } where data is rejoin_success or rejoin_failed payload.
+async function rejoin(srv, roomCode, token, opts) {
+  const sock = await connect(srv, opts);
+  sock.emit('rejoin', { roomCode, token });
+  const from = 0;
+  const end = Date.now() + 3000;
+  while (Date.now() < end) {
+    for (let i = from; i < sock.events.length; i++) {
+      const e = sock.events[i];
+      if (e.event === 'rejoin_success') return { sock, ok: true, data: e.args[0] };
+      if (e.event === 'rejoin_failed') return { sock, ok: false, data: e.args[0] };
+    }
+    await sleep(10);
+  }
+  throw new Error('no rejoin response');
 }
 
 async function joinRoom(srv, roomCode, name, opts) {
   const p = await connect(srv, opts);
   p.emit('join_room', { roomCode, playerName: name });
   const res = await waitEvent(p, 'join_success');
+  p.token = res.token;
   p.joinIndex = p.events.findIndex((e) => e.event === 'join_success') + 1;
   return { p, res };
 }
@@ -182,5 +202,5 @@ function rawSend(sock, str) {
 
 module.exports = {
   sleep, assert, startServer, connect, waitEvent, emitExpectError, quiet, loadContempt, withTravellers,
-  createRoom, joinRoom, playGame, teamCounts, sameComposition, rawSend, uniqueIp, TEAM_COMPOSITION,
+  createRoom, joinRoom, rejoin, playGame, teamCounts, sameComposition, rawSend, uniqueIp, TEAM_COMPOSITION,
 };

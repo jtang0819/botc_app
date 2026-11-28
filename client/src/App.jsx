@@ -2,19 +2,30 @@ import React, { useState } from 'react';
 import { io } from 'socket.io-client';
 import StorytellerView from './StorytellerView';
 import PlayerView from './PlayerView';
+import { getSession, clearSession } from './session';
 
 // Connect to the backend Node server
 const socket = io();
 
 export default function App() {
-  const [view, setView] = useState('home'); // 'home', 'storyteller', 'player'
-  
+  // 'home', 'storyteller', 'player' — resume the saved session's view if any
+  const [view, setView] = useState(() => getSession()?.role || 'home');
+
+  // Back to the home screen. Leaves (and forgets) any room we are still in.
+  const goBack = () => {
+    if (getSession()) {
+      socket.emit('leave_room', {});
+      clearSession();
+    }
+    setView('home');
+  };
+
   if (view === 'storyteller') {
-    return <StorytellerView socket={socket} goBack={() => setView('home')} />;
+    return <StorytellerView socket={socket} goBack={goBack} />;
   }
 
   if (view === 'player') {
-    return <PlayerView socket={socket} goBack={() => setView('home')} />;
+    return <PlayerView socket={socket} goBack={goBack} />;
   }
 
   return (

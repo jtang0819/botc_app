@@ -142,20 +142,84 @@ module.exports = [
     async run(srv) {
       const g = await L.playGame(srv, script, 3, { start: false });
       const { st, players, roomCode } = g;
+      // A dropped player stays listed (disconnected) during the grace period, then is removed.
       const from = st.events.length;
       players[1].close();
-      const list = await waitEvent(st, 'players_updated', { from, pred: (l) => l.length === 2 });
-      assert(!list.some((p) => p.name === 'Player2'), 'disconnected player still listed');
+      const flagged = await waitEvent(st, 'players_updated', {
+        from, pred: (l) => l.some((p) => p.name === 'Player2' && p.connected === false),
+      });
+      assert(flagged.length === 3, 'player removed immediately instead of after grace');
+      const list = await waitEvent(st, 'players_updated', { from, timeout: 4000, pred: (l) => l.length === 2 });
+      assert(!list.some((p) => p.name === 'Player2'), 'disconnected player still listed after grace');
+      // Storyteller drop: room survives the grace period start, then closes with room_closed.
       st.close();
+      await sleep(200);
+      assert(!players[0].events.some((e) => e.event === 'room_closed'), 'room closed before grace expired');
       for (const i of [0, 2]) {
-        const m = await waitEvent(players[i], 'error', { pred: (x) => /Room closed/.test(x) });
-        assert(m, 'no Room closed');
+        const m = await waitEvent(players[i], 'room_closed', { timeout: 4000 });
+        assert(m.reason === 'Room closed', `room_closed reason: ${m.reason}`);
       }
       await sleep(100);
       const late = await L.connect(srv);
       const m = await emitExpectError(late, 'join_room', { roomCode, playerName: 'Late' });
       assert(/not found/i.test(m), `join after close: ${m}`);
-      return 'player leave updates list; ST leave -> "Room closed", code dead';
+      return 'dropped player removed after grace; ST gone past grace -> room_closed, code dead';
+    },
+  },
+  {
+    name: 'phone_lock_rejoin',
+    async run(srv) {
+      const ip = L.uniqueIp();
+      const { st, roomCode } = await L.createRoom(srv, script, { ip });
+      const players = [];
+      for (let i = 0; i < 6; i++) players.push((await L.joinRoom(srv, roomCode, `Player${i + 1}`, { ip })).p);
+      // Phones lock: ST + players 1,2 drop; player 6 drops and never comes back.
+      const tokens = players.map((p) => p.token);
+      const stToken = st.token;
+      for (const s of [st, players[0], players[1], players[5]]) s.close();
+      await sleep(250);
+      // Forged / swapped tokens fail without disturbing anything.
+      const bad = await L.rejoin(srv, roomCode, 'x'.repeat(24), { ip });
+      assert(!bad.ok && /Could not rejoin/.test(bad.data.reason), 'forged token accepted');
+      const wrongRoom = await L.rejoin(srv, roomCode === 'ZZZZZ' ? 'YYYYY' : 'ZZZZZ', stToken, { ip });
+      assert(!wrongRoom.ok, 'token worked for another room');
+      // Storyteller returns on a new socket.
+      const st2 = await L.rejoin(srv, roomCode, stToken, { ip });
+      assert(st2.ok && st2.data.role === 'storyteller', 'ST rejoin failed');
+      assert(st2.data.assignments === null, 'assignments before start');
+      assert(st2.data.players.length === 6, `players ${st2.data.players.length}`);
+      assert(st2.data.players.filter((p) => !p.connected).length === 3, 'connected flags wrong');
+      const p1 = await L.rejoin(srv, roomCode, tokens[0], { ip });
+      const p2 = await L.rejoin(srv, roomCode, tokens[1], { ip });
+      assert(p1.ok && p2.ok && p1.data.role === 'player' && p1.data.character === null, 'player rejoin failed');
+      // Player 6 never returns: wait past the grace period, then they are removed.
+      const gone = await waitEvent(st2.sock, 'players_updated', { timeout: 4000, pred: (l) => l.length === 5 });
+      assert(!gone.some((p) => p.name === 'Player6'), 'Player6 not removed after grace');
+      assert((await L.rejoin(srv, roomCode, tokens[5], { ip })).ok === false, 'expired player could rejoin');
+      // Drop player 3 right before the game starts; they still get a seat.
+      players[2].close();
+      await sleep(100);
+      st2.sock.emit('start_game', { roomCode });
+      const started = await waitEvent(st2.sock, 'game_started');
+      assert(started.assignments.length === 5, `assignments ${started.assignments.length}`);
+      await waitEvent(p1.sock, 'receive_character');
+      await waitEvent(p2.sock, 'receive_character');
+      const p3 = await L.rejoin(srv, roomCode, tokens[2], { ip });
+      assert(p3.ok && p3.data.character, 'dropped player got no character on rejoin');
+      const mine = started.assignments.find((a) => a.playerName === 'Player3');
+      assert(mine.character.id === p3.data.character.id, 'rejoin character mismatch');
+      // Past grace after start nobody is removed; ST can rejoin and see assignments.
+      await sleep(1000);
+      st2.sock.close();
+      await sleep(1000);
+      const st3 = await L.rejoin(srv, roomCode, stToken, { ip });
+      assert(st3.ok && st3.data.assignments.length === 5, 'ST rejoin after start lost assignments');
+      // Two-tab takeover.
+      const dup = await L.rejoin(srv, roomCode, tokens[0], { ip });
+      assert(dup.ok, 'second tab rejoin failed');
+      const kicked = await waitEvent(p1.sock, 'room_closed');
+      assert(/another device/.test(kicked.reason), `takeover reason: ${kicked.reason}`);
+      return 'ST + 3 players rejoin by token; room survives; game starts; absent player removed; forged token fails';
     },
   },
   {
@@ -201,6 +265,20 @@ module.exports = [
       const list = await waitEvent(st, 'players_updated', { from, pred: (l) => l.some((p) => p.name === 'y'.repeat(20)) });
       assert(list.length === 2, 'list length');
       return 'dup/empty/21/control rejected; trimmed 20-char accepted';
+    },
+  },
+  {
+    name: 'invisible_names',
+    async run(srv) {
+      const ip = L.uniqueIp();
+      const { roomCode } = await L.createRoom(srv, script, { ip });
+      for (const [label, name] of [['zero-width space', 'Bo\u200bb'], ['RTL override', '\u202eevil'],
+        ['line separator', 'a\u2028b'], ['BOM', 'Bo\ufeffb']]) {
+        const s = await L.connect(srv, { ip });
+        const m = await emitExpectError(s, 'join_room', { roomCode, playerName: name });
+        assert(/invalid name/i.test(m), `${label} name not rejected: ${m}`);
+      }
+      return 'zero-width/bidi/format/separator names rejected';
     },
   },
 ];

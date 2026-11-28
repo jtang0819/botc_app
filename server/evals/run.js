@@ -11,7 +11,7 @@ const scenarios = [
   ...require('./scenarios/http'),
 ];
 const order = ['happy_path_7_players', 'full_range', 'crash_resistance', 'oversized_message', 'room_code_bruteforce',
-  'room_flood', 'spoofed_xff', 'impersonation', 'lobby_cleanup', 'late_join', 'http_headers', 'names'];
+  'room_flood', 'spoofed_xff', 'impersonation', 'lobby_cleanup', 'phone_lock_rejoin', 'late_join', 'http_headers', 'names', 'invisible_names'];
 scenarios.sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
 
 const TIMEOUT_MS = 90000;

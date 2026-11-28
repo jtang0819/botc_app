@@ -3,9 +3,10 @@ import { render, screen, act, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createFakeSocket } from './test/fakeSocket'
 import StorytellerView from './StorytellerView'
+import { getSession, saveSession } from './session'
 
-const setup = () => {
-  const socket = createFakeSocket()
+const setup = ({ connected = false } = {}) => {
+  const socket = createFakeSocket({ connected })
   const goBack = vi.fn()
   const utils = render(<StorytellerView socket={socket} goBack={goBack} />)
   return { socket, goBack, ...utils }
@@ -152,14 +153,110 @@ describe('StorytellerView', () => {
     expect(screen.getByText('(townsfolk)')).toBeInTheDocument()
   })
 
-  it('registers listeners and removes them on unmount', () => {
+  it('registers listeners and removes only its own handlers on unmount', () => {
     const { socket, unmount } = setup()
-    const events = ['room_created', 'players_updated', 'game_started', 'error']
-    events.forEach((e) => expect(socket.listenerCount(e)).toBe(1))
+    const events = ['connect', 'room_created', 'rejoin_success', 'rejoin_failed', 'room_closed', 'players_updated', 'game_started', 'error']
+    const other = vi.fn()
+    socket.on('players_updated', other)
+    events.forEach((e) => expect(socket.listenerCount(e)).toBeGreaterThanOrEqual(1))
     unmount()
-    events.forEach((e) => {
-      expect(socket.off).toHaveBeenCalledWith(e)
-      expect(socket.listenerCount(e)).toBe(0)
-    })
+    events.forEach((e) => expect(socket.listenerCount(e)).toBe(e === 'players_updated' ? 1 : 0))
+    socket.receive('players_updated', [])
+    expect(other).toHaveBeenCalled()
+  })
+
+  it('saves the token on room_created', async () => {
+    const user = userEvent.setup()
+    const { socket } = setup()
+    await uploadScript(user, ['imp'])
+    await user.click(await screen.findByRole('button', { name: 'Create Room' }))
+    act(() => socket.receive('room_created', { roomCode: 'ABCDE', token: 'tok' }))
+    expect(getSession()).toEqual({ role: 'storyteller', roomCode: 'ABCDE', token: 'tok' })
+  })
+
+  it('emits rejoin on mount when connected and on every connect', () => {
+    saveSession({ role: 'storyteller', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    expect(socket.emit).toHaveBeenCalledWith('rejoin', { roomCode: 'ABCDE', token: 'tok' })
+    act(() => socket.connect())
+    expect(socket.emit).toHaveBeenCalledTimes(2)
+  })
+
+  it('emits rejoin on connect when not connected at mount; ignores player sessions', () => {
+    saveSession({ role: 'player', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: false })
+    act(() => socket.connect())
+    expect(socket.emit).not.toHaveBeenCalled()
+  })
+
+  it('rejoin_success restores the lobby without an uploaded script', () => {
+    saveSession({ role: 'storyteller', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    act(() => socket.receive('rejoin_success', { role: 'storyteller', roomCode: 'ABCDE', players: players(3), assignments: null }))
+    expect(screen.getByText('ABCDE')).toBeInTheDocument()
+    expect(screen.getByText('Player 1')).toBeInTheDocument()
+  })
+
+  it('rejoin_success restores a running game', () => {
+    saveSession({ role: 'storyteller', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    act(() =>
+      socket.receive('rejoin_success', {
+        role: 'storyteller', roomCode: 'ABCDE', players: [],
+        assignments: [{ playerName: 'Alice', character: { id: 'imp', name: 'Imp', team: 'demon' } }],
+      }),
+    )
+    expect(screen.getByText('Game In Progress')).toBeInTheDocument()
+    expect(screen.getByText('Alice')).toBeInTheDocument()
+  })
+
+  it.each(['rejoin_failed', 'room_closed'])('%s resets to upload, clears the session and shows the reason', async (evt) => {
+    const user = userEvent.setup()
+    saveSession({ role: 'storyteller', roomCode: 'ABCDE', token: 'tok' })
+    const { socket } = setup({ connected: true })
+    act(() => socket.receive('rejoin_success', { roomCode: 'ABCDE', players: [], assignments: null }))
+    act(() => socket.receive(evt, { reason: 'Room expired' }))
+    expect(screen.getByText('Upload Script to Start')).toBeInTheDocument()
+    expect(screen.getByText('Room expired')).toBeInTheDocument()
+    expect(getSession()).toBeNull()
+    await user.click(screen.getByRole('button', { name: /Back/ }))
+  })
+
+  it('dims disconnected players with a reconnecting label', async () => {
+    const user = userEvent.setup()
+    const { socket } = setup()
+    await toLobby(user, socket)
+    act(() =>
+      socket.receive('players_updated', [
+        { id: 'a', name: 'Alice', connected: true },
+        { id: 'b', name: 'Bob', connected: false },
+      ]),
+    )
+    expect(screen.getAllByText('(reconnecting…)')).toHaveLength(1)
+    expect(screen.getByText('Bob').parentElement).toHaveClass('opacity-50')
+    expect(screen.getByText('Alice').parentElement).not.toHaveClass('opacity-50')
+  })
+
+  it('Close room emits leave_room, clears the session and resets to upload', async () => {
+    const user = userEvent.setup()
+    const { socket } = setup()
+    await toLobby(user, socket)
+    saveSession({ role: 'storyteller', roomCode: 'ABCDE', token: 't' })
+    await user.click(screen.getByRole('button', { name: 'Close room' }))
+    expect(socket.emit).toHaveBeenLastCalledWith('leave_room', {})
+    expect(getSession()).toBeNull()
+    expect(screen.getByText('Upload Script to Start')).toBeInTheDocument()
+  })
+
+  it('colours travellers purple in the assignments', async () => {
+    const user = userEvent.setup()
+    const { socket } = setup()
+    await toLobby(user, socket)
+    act(() =>
+      socket.receive('game_started', {
+        assignments: [{ playerName: 'Tom', character: { id: 'bureaucrat', name: 'Bureaucrat', team: 'traveller' } }],
+      }),
+    )
+    expect(screen.getByText('Bureaucrat')).toHaveClass('text-purple-400')
   })
 })

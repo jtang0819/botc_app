@@ -132,9 +132,9 @@ describe('Room creation and codes', () => {
     await start();
     const { st, roomCode: first } = await createRoom();
     const player = await joinPlayer(first, 'Alice');
-    const closed = once(player, 'error');
+    const closed = once(player, 'room_closed');
     const { roomCode: second } = await createRoom(contemptScript, st);
-    expect(await closed).toBe('Room closed');
+    expect(await closed).toEqual({ reason: 'Room closed' });
     expect(ctx.games.has(first)).toBe(false);
     expect(ctx.games.has(second)).toBe(true);
     expect(ctx.games.size).toBe(1);
@@ -183,7 +183,7 @@ describe('Script validation', () => {
 });
 
 describe('Joining', () => {
-  test('join_success, storyteller sees [{id,name}] without socket ids', async () => {
+  test('join_success, storyteller sees [{id,name,connected}] without socket ids', async () => {
     await start();
     const { st, roomCode } = await createRoom();
     const upd = once(st, 'players_updated');
@@ -196,7 +196,9 @@ describe('Joining', () => {
     const list = await upd;
     expect(list).toHaveLength(1);
     expect(list[0].name).toBe('Alice');
-    expect(Object.keys(list[0]).sort()).toEqual(['id', 'name']);
+    expect(Object.keys(list[0]).sort()).toEqual(['connected', 'id', 'name']);
+    expect(list[0].connected).toBe(true);
+    expect(typeof joined.token).toBe('string');
     expect(list[0].id).not.toBe(p.id);
   });
 
@@ -445,26 +447,29 @@ describe('Rate limiting', () => {
 });
 
 describe('Disconnect cleanup and TTL', () => {
-  test('player leaving while waiting is removed and storyteller updated', async () => {
-    await start();
+  test('player leaving while waiting is removed after grace and storyteller updated', async () => {
+    await start({ reconnectGraceMs: 150 });
     const { st, roomCode } = await createRoom();
     await joinPlayer(roomCode, 'Alice');
     const bob = await joinPlayer(roomCode, 'Bob');
     const upd = once(st, 'players_updated');
     bob.close();
-    const list = await upd;
+    const flagged = await upd;
+    expect(flagged.find(p => p.name === 'Bob').connected).toBe(false);
+    const list = await new Promise(r => st.on('players_updated', l => { if (l.length === 1) r(l); }));
     expect(list.map(p => p.name)).toEqual(['Alice']);
     expect(ctx.games.get(roomCode).players.size).toBe(1);
   });
 
-  test('storyteller leaving while waiting deletes room and notifies players', async () => {
-    await start();
+  test('storyteller leaving while waiting deletes room after grace and notifies players', async () => {
+    await start({ reconnectGraceMs: 150 });
     const { st, roomCode } = await createRoom();
     const p = await joinPlayer(roomCode, 'Alice');
-    const err = once(p, 'error');
+    const err = once(p, 'room_closed');
     st.close();
-    expect(await err).toBe('Room closed');
     await sleep(50);
+    expect(ctx.games.has(roomCode)).toBe(true);
+    expect(await err).toEqual({ reason: 'Room closed' });
     expect(ctx.games.has(roomCode)).toBe(false);
     // freed player can join elsewhere
     const other = await createRoom();
@@ -488,10 +493,10 @@ describe('Disconnect cleanup and TTL', () => {
   test('TTL sweep deletes old rooms (interval timer)', async () => {
     await start({ roomTtlMs: 150, sweepIntervalMs: 50 });
     const { roomCode, st } = await createRoom();
-    const exp = once(st, 'error');
+    const exp = once(st, 'room_closed');
     await sleep(400);
     expect(ctx.games.has(roomCode)).toBe(false);
-    expect(await exp).toBe('Room expired');
+    expect(await exp).toEqual({ reason: 'Room expired' });
   });
 
   test('manual sweep respects age', async () => {
@@ -519,7 +524,10 @@ describe('HTTP security', () => {
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');
     const csp = res.headers.get('content-security-policy');
     expect(csp).toMatch(/default-src 'self'/);
-    expect(csp).toMatch(/connect-src 'self' ws: wss:/);
+    expect(csp).toMatch(/connect-src 'self' /);
+    expect(csp).not.toMatch(/connect-src[^;]*\bwss?:(?=[\s;]|$)/);
+    expect(csp).toMatch(/wss:\/\/botc\.tangwalksdogs\.com/);
+    expect(csp).toMatch(/ws:\/\/localhost:5173/);
     expect(csp).not.toMatch(/upgrade-insecure-requests/);
     expect(res.headers.get('x-frame-options')).toBeTruthy();
   });
@@ -557,5 +565,282 @@ describe('HTTP security', () => {
     const res = await fetch(`${ctx.url}/some/spa/route`);
     expect(res.status).toBe(404);
     await new Promise(r => http.get(ctx.url, r).on('response', x => { x.resume(); r(); }));
+  });
+});
+
+describe('Rejoin, grace period, leave_room', () => {
+  const GRACE = { reconnectGraceMs: 250 };
+
+  // Create a room with `n` joined players. Returns tokens too.
+  async function lobby(n, opts = GRACE) {
+    await start(opts);
+    const stP = connect();
+    const st = await stP;
+    const created = once(st, 'room_created');
+    st.emit('create_room', contemptScript);
+    const { roomCode, token: stToken } = await created;
+    const players = [];
+    for (let i = 0; i < n; i++) {
+      const p = await connect();
+      const ok = once(p, 'join_success');
+      p.emit('join_room', { roomCode, playerName: `P${i + 1}` });
+      const { token } = await ok;
+      players.push({ sock: p, token, name: `P${i + 1}` });
+    }
+    return { st, stToken, roomCode, players };
+  }
+
+  async function rejoin(roomCode, token) {
+    const c = await connect();
+    const res = Promise.race([
+      once(c, 'rejoin_success').then(d => ({ ok: true, d })),
+      once(c, 'rejoin_failed').then(d => ({ ok: false, d })),
+    ]);
+    c.emit('rejoin', { roomCode, token });
+    return { c, res: await res };
+  }
+
+  async function startGame(st, roomCode) {
+    const started = once(st, 'game_started');
+    st.emit('start_game', { roomCode });
+    return started;
+  }
+
+  test('tokens are distinct url-safe strings', async () => {
+    const { stToken, players } = await lobby(2);
+    const all = [stToken, ...players.map(p => p.token)];
+    expect(new Set(all).size).toBe(3);
+    for (const t of all) expect(t).toMatch(/^[A-Za-z0-9_-]{24}$/);
+  });
+
+  test('player rejoin while waiting keeps seat and name, connected flag toggles', async () => {
+    const { st, roomCode, players } = await lobby(2, { reconnectGraceMs: 2000 });
+    const seen = [];
+    st.on('players_updated', l => seen.push(l.map(p => `${p.name}:${p.connected}`).join(',')));
+    players[0].sock.close();
+    await sleep(80);
+    expect(seen[seen.length - 1]).toBe('P1:false,P2:true');
+    const { c, res } = await rejoin(roomCode, players[0].token);
+    expect(res.ok).toBe(true);
+    expect(res.d).toMatchObject({ role: 'player', roomCode, character: null });
+    expect(res.d.script.characters.length).toBe(contemptScript.characters.length);
+    await sleep(50);
+    expect(seen[seen.length - 1]).toBe('P1:true,P2:true');
+    const game = ctx.games.get(roomCode);
+    expect(game.players.size).toBe(2);
+    expect(game.players.has(c.id)).toBe(true);
+    expect(ctx.pendingTimers()).toBe(0);
+    // name still reserved against newcomers
+    const dup = await connect();
+    const err = once(dup, 'error');
+    dup.emit('join_room', { roomCode, playerName: 'p1' });
+    expect(await err).toBe('That name is already taken.');
+  });
+
+  test('grace expiry removes player, then storyteller sees updated list', async () => {
+    const { st, roomCode, players } = await lobby(2);
+    const gone = new Promise(r => st.on('players_updated', l => { if (l.length === 1) r(l); }));
+    players[1].sock.close();
+    const list = await gone;
+    expect(list[0].name).toBe('P1');
+    expect(ctx.pendingTimers()).toBe(0);
+    const { res } = await rejoin(roomCode, players[1].token);
+    expect(res.ok).toBe(false);
+  });
+
+  test('grace expiry of storyteller closes room', async () => {
+    const { st, roomCode, players } = await lobby(1);
+    const closed = once(players[0].sock, 'room_closed');
+    st.close();
+    expect(await closed).toEqual({ reason: 'Room closed' });
+    expect(ctx.games.has(roomCode)).toBe(false);
+  });
+
+  test('storyteller rejoin during grace keeps room alive, then game can start', async () => {
+    const { st, stToken, roomCode, players } = await lobby(5, { reconnectGraceMs: 400 });
+    st.close();
+    await sleep(100);
+    const { c: st2, res } = await rejoin(roomCode, stToken);
+    expect(res.ok).toBe(true);
+    expect(res.d.role).toBe('storyteller');
+    expect(res.d.assignments).toBeNull();
+    expect(res.d.players.map(p => p.name)).toEqual(['P1', 'P2', 'P3', 'P4', 'P5']);
+    await sleep(500);
+    expect(ctx.games.has(roomCode)).toBe(true);
+    const chars = players.map(p => once(p.sock, 'receive_character'));
+    const started = await startGame(st2, roomCode);
+    expect(started.assignments).toHaveLength(5);
+    await Promise.all(chars);
+  });
+
+  test('storyteller rejoin while playing returns assignments', async () => {
+    const { st, stToken, roomCode } = await lobby(5);
+    const started = await startGame(st, roomCode);
+    st.close();
+    await sleep(50);
+    const { res } = await rejoin(roomCode, stToken);
+    expect(res.ok).toBe(true);
+    expect(res.d.assignments).toEqual(started.assignments);
+    expect(ctx.pendingTimers()).toBe(0);
+  });
+
+  test('disconnected waiting player still gets character after start via rejoin', async () => {
+    const { st, roomCode, players } = await lobby(5, { reconnectGraceMs: 2000 });
+    players[2].sock.close();
+    await sleep(50);
+    const started = await startGame(st, roomCode);
+    expect(started.assignments).toHaveLength(5);
+    const { res } = await rejoin(roomCode, players[2].token);
+    expect(res.ok).toBe(true);
+    const mine = started.assignments.find(a => a.playerName === 'P3');
+    expect(res.d.character).toEqual(mine.character);
+    // grace timer firing after start must not remove them
+    expect(ctx.games.get(roomCode).players.size).toBe(5);
+  });
+
+  test('player rejoin while playing does not remove them after grace', async () => {
+    const { st, roomCode, players } = await lobby(5);
+    await startGame(st, roomCode);
+    players[0].sock.close();
+    await sleep(400);
+    expect(ctx.games.get(roomCode).players.size).toBe(5);
+    const { res } = await rejoin(roomCode, players[0].token);
+    expect(res.ok).toBe(true);
+    expect(res.d.character).toBeTruthy();
+  });
+
+  test.each([
+    ['wrong token', (rc) => ({ roomCode: rc, token: 'nope' })],
+    ['unknown room', (rc, t) => ({ roomCode: rc === 'ZZZZZ' ? 'YYYYY' : 'ZZZZZ', token: t })],
+    ['bad room type', (rc, t) => ({ roomCode: 5, token: t })],
+    ['token too long', (rc) => ({ roomCode: rc, token: 'a'.repeat(65) })],
+    ['empty token', (rc) => ({ roomCode: rc, token: '' })],
+    ['token wrong type', (rc) => ({ roomCode: rc, token: 7 })],
+    ['null payload', () => null],
+    ['array payload', () => []],
+  ])('rejoin_failed: %s', async (_label, mk) => {
+    const { roomCode, players } = await lobby(1);
+    const c = await connect();
+    const failed = once(c, 'rejoin_failed');
+    c.emit('rejoin', mk(roomCode, players[0].token));
+    expect(await failed).toEqual({ reason: 'Could not rejoin. The room may have closed.' });
+  });
+
+  test('rejoin_failed when socket is already in a room', async () => {
+    const { roomCode, players } = await lobby(2);
+    const failed = once(players[0].sock, 'rejoin_failed');
+    players[0].sock.emit('rejoin', { roomCode, token: players[1].token });
+    await failed;
+  });
+
+  test('two-tab takeover detaches the old socket', async () => {
+    const { roomCode, players, st } = await lobby(1, { reconnectGraceMs: 2000 });
+    const kicked = once(players[0].sock, 'room_closed');
+    const { c, res } = await rejoin(roomCode, players[0].token);
+    expect(res.ok).toBe(true);
+    expect(await kicked).toEqual({ reason: 'Opened on another device.' });
+    const game = ctx.games.get(roomCode);
+    expect([...game.players.keys()]).toEqual([c.id]);
+    expect(game.players.get(c.id).connected).toBe(true);
+    // old socket dropping later changes nothing
+    players[0].sock.close();
+    await sleep(80);
+    expect(game.players.get(c.id).connected).toBe(true);
+    expect(ctx.pendingTimers()).toBe(0);
+    expect(st.connected).toBe(true);
+  });
+
+  test('two-tab takeover for storyteller', async () => {
+    const { st, stToken, roomCode } = await lobby(1);
+    const kicked = once(st, 'room_closed');
+    const { c, res } = await rejoin(roomCode, stToken);
+    expect(res.ok).toBe(true);
+    expect(await kicked).toEqual({ reason: 'Opened on another device.' });
+    expect(ctx.games.get(roomCode).storytellerId).toBe(c.id);
+  });
+
+  test('leave_room: storyteller deletes room, others get room_closed, caller gets left_room', async () => {
+    const { st, roomCode, players } = await lobby(2, { reconnectGraceMs: 2000 });
+    const closed = players.map(p => once(p.sock, 'room_closed'));
+    const left = once(st, 'left_room');
+    st.emit('leave_room', {});
+    expect(await left).toEqual({});
+    for (const c of closed) expect(await c).toEqual({ reason: 'Room closed' });
+    expect(ctx.games.has(roomCode)).toBe(false);
+  });
+
+  test('leave_room: player in waiting room is removed', async () => {
+    const { st, players } = await lobby(2, { reconnectGraceMs: 2000 });
+    const upd = new Promise(r => st.on('players_updated', l => { if (l.length === 1) r(l); }));
+    const left = once(players[0].sock, 'left_room');
+    players[0].sock.emit('leave_room', {});
+    await left;
+    expect((await upd)[0].name).toBe('P2');
+    expect(ctx.pendingTimers()).toBe(0);
+  });
+
+  test('leave_room: player in playing room is kept, marked disconnected', async () => {
+    const { st, roomCode, players } = await lobby(5);
+    await startGame(st, roomCode);
+    const upd = once(st, 'players_updated');
+    const left = once(players[0].sock, 'left_room');
+    players[0].sock.emit('leave_room');
+    await left;
+    const list = await upd;
+    expect(list).toHaveLength(5);
+    expect(list.find(p => p.name === 'P1').connected).toBe(false);
+    // can still be re-joined with the token, and the socket is free for another room
+    const { res } = await rejoin(roomCode, players[0].token);
+    expect(res.ok).toBe(true);
+  });
+
+  test('leave_room when not in a room still acks', async () => {
+    await start();
+    const c = await connect();
+    const left = once(c, 'left_room');
+    c.emit('leave_room', {});
+    expect(await left).toEqual({});
+  });
+
+  test('left player can join another room; old room deletion does not touch them', async () => {
+    const { st, roomCode, players } = await lobby(1, { reconnectGraceMs: 2000 });
+    const left = once(players[0].sock, 'left_room');
+    players[0].sock.emit('leave_room', {});
+    await left;
+    const other = await createRoom();
+    const ok = once(players[0].sock, 'join_success');
+    players[0].sock.emit('join_room', { roomCode: other.roomCode, playerName: 'P1' });
+    await ok;
+    st.emit('leave_room', {});
+    await sleep(80);
+    expect(ctx.games.has(roomCode)).toBe(false);
+    expect(players[0].sock.connected).toBe(true);
+  });
+
+  test('close() clears pending grace timers', async () => {
+    const { st, players } = await lobby(1, { reconnectGraceMs: 60000 });
+    players[0].sock.close();
+    await sleep(50);
+    expect(ctx.pendingTimers()).toBe(1);
+    st.close();
+    await sleep(50);
+    expect(ctx.pendingTimers()).toBe(2);
+    await ctx.close();
+    expect(ctx.pendingTimers()).toBe(0);
+    ctx = null;
+  });
+
+  test('rate limit key honours XFF from a loopback peer', async () => {
+    await start({ limits: { create: { points: 1, duration: 60 } } });
+    const mk = async (xff) => {
+      const c = await connect({ extraHeaders: { 'X-Forwarded-For': xff } });
+      const room = once(c, 'room_created');
+      const err = once(c, 'error');
+      c.emit('create_room', contemptScript);
+      return Promise.race([room.then(() => 'ok'), err.then(() => 'limited')]);
+    };
+    expect(await mk('1.1.1.1')).toBe('ok');
+    expect(await mk('2.2.2.2')).toBe('ok');
+    expect(await mk('2.2.2.2')).toBe('limited');
   });
 });
