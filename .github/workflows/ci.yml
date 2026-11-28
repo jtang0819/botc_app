@@ -98,6 +98,10 @@ jobs:
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
+      - name: Deploy script tests
+        working-directory: ${{ github.workspace }}
+        run: bash deploy/test/run-tests.sh
+
       - name: Upload server coverage
         if: always()
         uses: actions/upload-artifact@v7
