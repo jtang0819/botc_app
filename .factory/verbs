@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Factory adapter: .factory/verbs <verb>. Exit code 0 = pass. Nothing here deploys.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+usage() { echo "usage: .factory/verbs setup|test|lint|build|health|smoke" >&2; exit 2; }
+
+# Run the named functions at the same time, then print each one's output in order.
+# Fails if any of them failed.
+parallel() {
+  local logs fn failed=0 i=0
+  local pids=()
+  logs="$(mktemp -d)"
+  for fn in "$@"; do
+    ( set -e; "$fn" ) >"$logs/$fn" 2>&1 &
+    pids+=("$!")
+  done
+  for fn in "$@"; do
+    local rc=0
+    wait "${pids[$i]}" || rc=$?
+    i=$((i + 1))
+    echo "== $fn"
+    cat "$logs/$fn"
+    if [ "$rc" -ne 0 ]; then echo "== $fn FAILED (exit $rc)"; failed=1; fi
+  done
+  rm -rf "$logs"
+  return "$failed"
+}
+
+client_setup() { cd client; npm ci; }
+server_setup() { cd server; npm ci; }
+client_tests() { cd client; npm test; }
+server_tests() { cd server; npm test; }
+deploy_tests() { bash deploy/test/run-tests.sh; }
+
+lint() {
+  bash -n .factory/verbs
+  node --check .factory/intake.js
+  (cd client && npm run lint)
+}
+
+build() {
+  (cd client && npm run build)
+  # The server (and its evals) serve the client from server/public (gitignored).
+  rm -rf server/public
+  cp -r client/dist server/public
+}
+
+health() { curl -fsS http://127.0.0.1:3001/; }
+
+# Local copy of CI's "Docker build and smoke test" job. It uses plain `docker run`, because
+# docker-compose.yml pins the live container's name and port. Docker picks a free port.
+SMOKE=botc_factory_smoke
+SMOKE_TMP=
+smoke_cleanup() {
+  docker rm -f "$SMOKE" >/dev/null 2>&1 || true
+  docker image rm "$SMOKE" >/dev/null 2>&1 || true
+  if [ -n "$SMOKE_TMP" ]; then rm -rf "$SMOKE_TMP"; fi
+}
+
+smoke() {
+  local status='' addr url code
+  trap smoke_cleanup EXIT
+  SMOKE_TMP="$(mktemp -d)"
+  docker rm -f "$SMOKE" >/dev/null 2>&1 || true
+  docker build -t "$SMOKE" .
+  docker run -d --name "$SMOKE" \
+    --read-only --tmpfs /tmp \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --memory 256m --pids-limit 100 \
+    -e NODE_ENV=production \
+    -e ALLOWED_ORIGINS=https://smoke.invalid \
+    -p 127.0.0.1::3001 \
+    "$SMOKE"
+
+  for _ in $(seq 1 30); do
+    status="$(docker inspect -f '{{.State.Health.Status}}' "$SMOKE")"
+    echo "health: $status"
+    case "$status" in healthy | unhealthy) break ;; esac
+    sleep 2
+  done
+  if [ "$status" != healthy ]; then
+    echo "container did not become healthy" >&2
+    docker logs "$SMOKE" >&2 || true
+    return 1
+  fi
+
+  addr="$(docker port "$SMOKE" 3001/tcp)"
+  url="http://$addr"
+  curl -fsS -D "$SMOKE_TMP/headers" -o "$SMOKE_TMP/body" "$url/"
+  grep -qi '^content-security-policy:' "$SMOKE_TMP/headers"
+  grep -qi '<div id="root"' "$SMOKE_TMP/body"
+
+  # A same-host Origin is accepted even though ALLOWED_ORIGINS doesn't list it.
+  code="$(curl -sS -H "Origin: $url" -o "$SMOKE_TMP/handshake" -w '%{http_code}' \
+    "$url/socket.io/?EIO=4&transport=polling")"
+  [ "$code" = 200 ]
+  head -c 2 "$SMOKE_TMP/handshake" | grep -q '^0{'
+  echo "smoke passed"
+}
+
+[ "$#" -eq 1 ] || usage
+case "$1" in
+  setup) parallel client_setup server_setup ;;
+  test) parallel client_tests server_tests deploy_tests ;;
+  lint | build | health | smoke) "$1" ;;
+  *) usage ;;
+esac

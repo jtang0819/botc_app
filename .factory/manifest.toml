@@ -1,0 +1,27 @@
+# Factory manifest. This repo is public: no secrets, hostnames, addresses or machine paths here.
+[project]
+name = "botc_app"
+depth = "L4"               # plans go down to unit level: L2 spec, L3 architecture, L4 unit tests
+autonomy = "human-merge"   # the factory opens PRs; only the owner merges
+
+[verbs]
+path = ".factory/verbs"
+available = ["setup", "test", "lint", "build", "health", "smoke"]
+
+[worker]
+dockerfile = ".factory/worker.Dockerfile"
+
+[guards]
+never_deploy = true                      # the project's own deployer ships main after CI passes
+flagged_paths = ["deploy/"]              # changes here need a flagged PR
+forbidden_compose_projects = ["botc_app"]  # the live project; smoke uses botc_factory_smoke
+new_socket_event_needs_decision = true   # R13
+no_new_official_role_text = true         # R14
+limits_change_needs_decision = true      # room, player, TTL and rate limits; coverage floors
+coverage_floors = { statements = 90, branches = 82, functions = 90, lines = 92 }
+
+[intake]                   # R15, implemented by .factory/intake.js
+filter = ".factory/intake.js"
+owner_opened = true
+label = "factory"
+# Don't add issue templates that apply this label: they would let anyone past the filter.
