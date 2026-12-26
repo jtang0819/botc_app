@@ -19,45 +19,56 @@ The project follows a **monorepo structure** with two main applications:
   - `StorytellerView.jsx` - Storyteller/host interface
   - `PlayerView.jsx` - Player game interface
   - `roles.json` - Static role definitions
-- **Styling:** Tailwind CSS via `index.css`
+  - `scriptParser.js` - Turns an uploaded script JSON into `{ scriptName, characters }`
+  - `session.js` - Keeps the role, room code and rejoin token in `sessionStorage`
+- **Styling:** Components use Tailwind class names and `index.css` has `@tailwind` directives, but `tailwindcss` is not a dependency and no build step runs it, so those classes currently have no effect
 - **Server communication:** Socket.io client for real-time updates
 
 ### Backend (Express.js + Socket.io)
 - **Location:** `server/`
 - **Technology:** Express.js, Socket.io for WebSocket communication
-- **Entry point:** `server.js`
-- **Key module:** `gameLogic.js` - Handles team composition and character assignments
+- **Entry point:** `server.js` - Listens on `PORT` (default 3001)
+- **Key modules:**
+  - `app.js` - `createServer()` factory: HTTP, Socket.io handlers, validation, rate limits
+  - `gameLogic.js` - Team composition and character assignments
 - **Behavior:**
-  - Manages game rooms via 4-letter room codes
+  - Manages game rooms via 5-character room codes (`A-Z` and `2-9`, without `I` and `O`)
   - Handles Storyteller and player Socket.io events
-  - Serves the built React client from `/public` directory
+  - Serves the built React client from `server/public/` (git-ignored; copy `client/dist/` there)
   - Falls back to `index.html` for SPA routing
 
 ### Docker Setup
 - **Multi-stage build:** Client is built first, then served alongside the server
-- **Node version:** `node:20-alpine`
+- **Node version:** Node 22 (`node:22.23.5-alpine`)
 - **Single container:** Both server and client run in one container
-- **Port:** 3001 (both client and server)
-- **Docker version requirement:** 29+
+- **Port:** 3001 (both client and server), published on `127.0.0.1` only
+- **Requires:** Docker with the Compose plugin (`docker compose`)
 
 ## Common Commands
 
 ### Development
 
-**Start server (development mode):**
-```bash
-cd server && npm run dev
-```
-Server runs on `http://localhost:3001` with auto-reload via nodemon.
+**Prerequisites:** Node 22 (22.13 or newer; CI and Docker use 22) with its bundled npm. `npm run dev` in `server/` also needs `nodemon` on the PATH: it is not in `package.json`, so install it with `npm install -g nodemon` or use `node --watch server.js` instead.
 
-**Start client (development mode):**
+**Run the whole app locally (client and server on one origin):**
+```bash
+cd client && npm ci && npm run build && rm -rf ../server/public && cp -r dist ../server/public
+cd ../server && npm ci && npm start
+```
+Open `http://localhost:3001`. Rebuild and copy again after client changes.
+
+**Start server with auto-reload:**
+```bash
+cd server && npm run dev             # needs nodemon
+cd server && node --watch server.js  # no extra install
+```
+Server runs on `http://localhost:3001`.
+
+**Start client dev server:**
 ```bash
 cd client && npm run dev
 ```
-Client runs on `http://localhost:5173` with Vite HMR.
-
-**Run both simultaneously:**
-Open two terminal windows and run the above commands in each.
+Client runs on `http://localhost:5173` with Vite HMR. This is UI-only: the client calls `io()` with no URL, so it connects to the page's own origin, and `vite.config.js` has no `/socket.io` proxy to port 3001. Creating and joining rooms doesn't work from this port.
 
 ### Testing & Linting
 
@@ -73,6 +84,17 @@ cd server && npm run eval            # all scenarios
 cd server && npm run eval -- names   # one scenario
 ```
 Evals live in `server/evals/`. Each scenario spawns the real `node server.js` on a random port (never 3001) and drives it with socket.io clients: happy path, abuse/crash resistance, rate limits, spoofed X-Forwarded-For, lobby cleanup, HTTP headers. Every phase of work must add tests and evals and keep both green.
+
+**Run client tests:**
+```bash
+cd client && npm test
+```
+Vitest with jsdom; tests are in `client/src/*.test.{js,jsx}`.
+
+**Run deploy script tests:**
+```bash
+bash deploy/test/run-tests.sh
+```
 
 **Lint client code:**
 ```bash
@@ -111,11 +133,40 @@ Use `npm ci` in CI/CD pipelines for deterministic installs (locks to `package-lo
 
 ### Socket.io Events
 
-The server emits and listens to game events. Key event flows:
+All handlers are in `server/app.js`. This table lists every application event; update it when the protocol changes.
+
+Client → server:
+
+| Event | Payload | Sent by | Success reply | Failure reply |
+|---|---|---|---|---|
+| `create_room` | `{ scriptName?, characters: [{ id, name, team }] }` | Storyteller | `room_created` | `error` |
+| `join_room` | `{ roomCode, playerName }` | Player | `join_success`; the Storyteller gets `players_updated` | `error` |
+| `start_game` | `{ roomCode }` | Storyteller | `game_started`; each player gets `receive_character` | `error` |
+| `rejoin` | `{ roomCode, token }` | Either | `rejoin_success`; if a player rejoined, the Storyteller gets `players_updated` | `rejoin_failed`, or `error` if rate limited |
+| `leave_room` | `{}` (ignored) | Either | `left_room`; if a player left, the Storyteller gets `players_updated`; if the Storyteller left, the players get `room_closed` | `error` if rate limited |
+
+Server → client:
+
+| Event | Payload | Sent to |
+|---|---|---|
+| `room_created` | `{ roomCode, token }` | Storyteller |
+| `join_success` | `{ roomCode, script, token }` | The joining player |
+| `players_updated` | `[{ id, name, connected }]` | Storyteller |
+| `receive_character` | `{ character: { id, name, team } }` | Each player, own character only |
+| `game_started` | `{ assignments: [{ playerName, character }] }` | Storyteller |
+| `rejoin_success` | Storyteller: `{ role, roomCode, players, assignments\|null }`; player: `{ role, roomCode, script, character\|null }` | The rejoining socket |
+| `rejoin_failed` | `{ reason }` | The rejoining socket |
+| `left_room` | `{}` | The leaving socket |
+| `room_closed` | `{ reason }` | Sockets removed from a room they didn't choose to leave |
+| `error` | A plain string, not an object | The socket whose request failed |
+
+Limits per client IP (`DEFAULTS.limits` in `server/app.js`): `create_room` 5/min, `join_room` and `rejoin` 60/min combined, all events 300 per 10 s. Going over a limit sends `error`.
+
+Key event flows:
 
 1. **Storyteller creates a game:**
    - Client emits `create_room` with script data
-   - Server responds with `room_created` containing a room code
+   - Server responds with `room_created` containing a room code and a rejoin `token`
 
 2. **Players join:**
    - Client emits `join_room` with room code and player name
@@ -124,7 +175,8 @@ The server emits and listens to game events. Key event flows:
 3. **Game starts:**
    - Storyteller emits `start_game`
    - Server calls `buildAssignments()` from `gameLogic.js`
-   - Server sends `receive_character` to each player with their assigned role
+   - Server sends `receive_character` to each player with their assigned role, and `game_started` with the full list to the storyteller
+
 4. **Rejoin / grace period:** `room_created` and `join_success` include a `token`. After a drop (phone lock, Wi-Fi blip) the client emits `rejoin { roomCode, token }` from its new socket; the server replies `rejoin_success` (storyteller: `{ role, roomCode, players, assignments|null }`; player: `{ role, roomCode, script, character|null }`) or `rejoin_failed { reason }`. In a waiting room a disconnected member is kept for `reconnectGraceMs` (env `RECONNECT_GRACE_MS`, default 5 min) before removal (a storyteller timeout closes the room); in a playing room they are only marked disconnected until the TTL sweep. `players_updated` is `[{ id, name, connected }]`.
 5. **Leaving / closing:** `leave_room {}` is always acked with `left_room {}` (storyteller deletes the room; waiting-room player is removed; playing-room player is kept, marked disconnected). Rooms ending (storyteller left, expired, replaced, or seat opened on another device) send `room_closed { reason }`, not `error`.
 
@@ -139,9 +191,12 @@ The server emits and listens to game events. Key event flows:
 ```
 botc_app/
 ├── server/                 # Express backend
-│   ├── server.js          # Main server, Socket.io handlers
+│   ├── server.js          # Entry point (port, process error handlers)
+│   ├── app.js             # createServer(): HTTP, Socket.io handlers
 │   ├── gameLogic.js       # Team composition, assignments
 │   ├── tests/             # Jest test files
+│   ├── evals/             # End-to-end scenarios
+│   ├── public/            # Copied client build (git-ignored)
 │   ├── package.json
 │   └── node_modules/
 ├── client/                # React frontend
@@ -149,15 +204,19 @@ botc_app/
 │   │   ├── App.jsx        # Home screen, routing
 │   │   ├── StorytellerView.jsx
 │   │   ├── PlayerView.jsx
+│   │   ├── scriptParser.js # Script JSON parsing
+│   │   ├── session.js     # Rejoin session storage
 │   │   ├── roles.json     # Role definitions
 │   │   ├── main.jsx       # React entry point
-│   │   └── index.css      # Tailwind styles
+│   │   └── index.css      # Global styles
 │   ├── dist/              # Build output
 │   ├── index.html
 │   ├── vite.config.js
 │   ├── eslint.config.js
 │   ├── package.json
 │   └── node_modules/
+├── deploy/                # Pull-based deploy script and tests
+├── .github/workflows/ci.yml # CI
 ├── Dockerfile             # Multi-stage Docker build
 ├── docker-compose.yml     # Container orchestration
 ├── README.md
@@ -166,7 +225,7 @@ botc_app/
 
 ## Development Notes
 
-- The Docker image combines the built client and server; for local development, run them separately
-- Socket.io CORS is currently set to `"*"` — restrict `origin` to your frontend domain in production
+- The Docker image combines the built client and server; for local development, see "Development" above
+- HTTP and Socket.io CORS use an origin allowlist: `ALLOWED_ORIGINS` (comma-separated), defaulting to `allowedOrigins` in `server/app.js`. Socket.io also accepts same-origin requests
 - Game state is stored in-memory; it resets on server restart
 - Test files use Jest with `forceExit` flag; tests that create servers must clean up properly
