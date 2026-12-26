@@ -1,7 +1,7 @@
 # Factory manifest. This repo is public: no secrets, hostnames, addresses or machine paths here.
 [project]
 name = "botc_app"
-depth = "L4"               # plans go down to unit level: L2 spec, L3 architecture, L4 unit tests
+depth = "full"             # observe < operate < maintain < code < full
 autonomy = "human-merge"   # the factory opens PRs; only the owner merges
 
 [verbs]
