@@ -94,6 +94,10 @@ Server → client:
 
 After a drop, the client sends `rejoin` with the `token` it got from `room_created` or `join_success`.
 
+## Internal Endpoint
+
+`GET /internal/rooms` returns `{ "playing": N }`, the number of started games with someone still connected. It only answers requests made directly from the server's own machine (in Docker, from inside the container). Everyone else gets a 404.
+
 ## Configuration
 
 Server environment variables:

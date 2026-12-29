@@ -50,4 +50,55 @@ module.exports = [
       return `CSP+frame-ancestors, no X-Powered-By; evil origin ${evil.status}, allowed origin 200`;
     },
   },
+  {
+    // R12: the deploy script reads this from inside the container to avoid cutting off a live game.
+    name: 'room_stats',
+    async run(srv) {
+      const script = L.loadContempt();
+      const stats = (headers) => get(srv, '/internal/rooms', headers);
+      const expectPlaying = async (n, when) => {
+        const want = JSON.stringify({ playing: n });
+        const end = Date.now() + 3000;
+        let r;
+        do { // a dropped socket takes a moment to register
+          r = await stats();
+          if (r.status === 200 && r.body === want) return;
+          await L.sleep(20);
+        } while (Date.now() < end);
+        throw new Error(`${when}: want ${want}, got ${r.status} ${r.body.slice(0, 80)}`);
+      };
+      // For steps that must NOT change the count: let the server see the drop first.
+      const expectStill = async (n, when) => { await L.quiet(); await expectPlaying(n, when); };
+
+      await expectPlaying(0, 'no rooms');
+      await L.playGame(srv, script, 5, { start: false });
+      await expectStill(0, 'waiting room only');
+      const a = await L.playGame(srv, script, 5);
+      await expectPlaying(1, 'one game');
+      const b = await L.playGame(srv, script, 5);
+      await expectPlaying(2, 'two games');
+
+      a.players.forEach((p) => p.close());
+      await expectStill(2, 'game A has only its Storyteller');
+      a.st.close();
+      await expectPlaying(1, 'game A abandoned');
+      b.st.close();
+      b.players.slice(1).forEach((p) => p.close());
+      await expectStill(1, 'game B has only one player');
+
+      const back = await L.rejoin(srv, a.roomCode, a.players[0].token);
+      assert(back.ok, 'rejoin to abandoned game failed');
+      await expectPlaying(2, 'player back in game A');
+      back.sock.close();
+      await expectPlaying(1, 'game A abandoned again');
+      b.players[0].emit('leave_room', {});
+      await expectPlaying(0, 'last player left game B');
+
+      for (const headers of [{ 'X-Forwarded-For': '127.0.0.1' }, { 'CF-Connecting-IP': '203.0.113.9' }]) {
+        const r = await stats(headers);
+        assert(r.status === 404 && !/playing/.test(r.body), `proxied request got ${r.status}`);
+      }
+      return 'counts only started games with someone connected; proxied requests get 404';
+    },
+  },
 ];
