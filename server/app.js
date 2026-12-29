@@ -65,19 +65,25 @@ function validToken(t) {
   return typeof t === 'string' && t.length >= 1 && t.length <= TOKEN_MAX_LEN;
 }
 
+// Lower-case, drop any zone id, and unwrap ::ffff:-mapped IPv4 to dotted form.
+function normalizeAddr(addr) {
+  const a = addr.trim().toLowerCase().split('%')[0];
+  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(a);
+  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(a);
+  if (dotted) return dotted[1];
+  if (hex) {
+    const hi = parseInt(hex[1], 16);
+    const lo = parseInt(hex[2], 16);
+    return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
+  return a;
+}
+
 // True for loopback, private, and link-local peer addresses (IPv4, IPv6, and ::ffff:-mapped IPv4).
 // Only such peers (our reverse proxy / docker bridge) may supply X-Forwarded-For.
 function isTrustedProxyAddr(addr) {
   if (typeof addr !== 'string') return false;
-  let a = addr.trim().toLowerCase().split('%')[0];
-  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(a);
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(a);
-  if (dotted) a = dotted[1];
-  else if (hex) {
-    const hi = parseInt(hex[1], 16);
-    const lo = parseInt(hex[2], 16);
-    a = `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
-  }
+  const a = normalizeAddr(addr);
   if (net.isIPv4(a)) {
     const [p, q] = a.split('.').map(Number);
     return p === 127 || p === 10 || (p === 172 && q >= 16 && q <= 31)
@@ -90,6 +96,19 @@ function isTrustedProxyAddr(addr) {
     return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
   }
   return false;
+}
+
+const PROXY_HEADER_RE = /^(x-forwarded-.*|forwarded|x-real-ip|via|cf-.*)$/;
+
+// True only for a request made directly from this machine (in Docker: from inside the container).
+// Uses the socket's peer address, never req.ip, which follows X-Forwarded-For. Any proxy header
+// means the request came from elsewhere through a local proxy, so it is refused as well.
+function isDirectLoopback(req) {
+  const peer = req.socket.remoteAddress;
+  if (typeof peer !== 'string') return false;
+  const a = normalizeAddr(peer);
+  if (a !== '::1' && !(net.isIPv4(a) && a.startsWith('127.'))) return false;
+  return !Object.keys(req.headers).some(h => PROXY_HEADER_RE.test(h));
 }
 
 // Behind Caddy the real client IP is the LAST X-Forwarded-For entry (earlier entries are
@@ -184,6 +203,8 @@ function createServer(options = {}) {
       .split(',').map(s => s.trim()).filter(Boolean)
   );
 
+  const games = new Map(); // roomCode -> game
+
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -208,6 +229,11 @@ function createServer(options = {}) {
     origin: (origin, cb) => cb(null, !origin || allowedOrigins.has(origin)),
     methods: ['GET', 'POST'],
   }));
+  // Lets the deploy script wait for live games. Everyone but the container itself gets a 404.
+  app.get('/internal/rooms', (req, res) => {
+    if (!isDirectLoopback(req)) return res.status(404).end();
+    res.json({ playing: countLiveGames() });
+  });
   app.use(express.static(opts.publicDir));
   app.get('*', (req, res) => {
     res.sendFile(path.join(opts.publicDir, 'index.html'), (err) => {
@@ -241,7 +267,6 @@ function createServer(options = {}) {
     global: new RateLimiterMemory(opts.limits.global),
   };
 
-  const games = new Map(); // roomCode -> game
   let closing = false;
 
   function getIp(socket) {
@@ -256,6 +281,16 @@ function createServer(options = {}) {
 
   function playersList(game) {
     return [...game.players.values()].map(p => ({ id: p.key, name: p.name, connected: p.connected }));
+  }
+
+  // Started games with at least one member (Storyteller or player) still connected.
+  function countLiveGames() {
+    let n = 0;
+    for (const game of games.values()) {
+      if (game.status !== 'playing') continue;
+      if (game.storytellerConnected || [...game.players.values()].some(p => p.connected)) n++;
+    }
+    return n;
   }
 
   function notifyPlayers(game) {

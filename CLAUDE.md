@@ -83,7 +83,7 @@ Tests are in `server/tests/*.test.js`. Jest is configured with 15-second timeout
 cd server && npm run eval            # all scenarios
 cd server && npm run eval -- names   # one scenario
 ```
-Evals live in `server/evals/`. Each scenario spawns the real `node server.js` on a random port (never 3001) and drives it with socket.io clients: happy path, abuse/crash resistance, rate limits, spoofed X-Forwarded-For, lobby cleanup, HTTP headers. Every phase of work must add tests and evals and keep both green.
+Evals live in `server/evals/`. Each scenario spawns the real `node server.js` on a random port (never 3001) and drives it with socket.io clients: happy path, abuse/crash resistance, rate limits, spoofed X-Forwarded-For, lobby cleanup, HTTP headers, live-game count. Every phase of work must add tests and evals and keep both green.
 
 **Run client tests:**
 ```bash
@@ -166,7 +166,11 @@ Server → client:
 
 Limits per client IP (`DEFAULTS.limits` in `server/app.js`): `create_room` 5/min, `join_room` and `rejoin` 60/min combined, all events 300 per 10 s. Going over a limit sends `error`.
 
-Key event flows:
+### Internal HTTP endpoint
+
+`GET /internal/rooms` returns `{ "playing": N }`: started games with at least one member (Storyteller or player) connected. It is a read-only signal so a deploy can wait for live games. It answers only a direct loopback request, i.e. from inside the container. Any other peer, or any request with a proxy header (`X-Forwarded-*`, `CF-*`, ...), gets 404. The check uses `req.socket.remoteAddress`; never use `req.ip`, which follows `X-Forwarded-For`.
+
+### Key event flows
 
 1. **Storyteller creates a game:**
    - Client emits `create_room` with script data
