@@ -1,154 +1,148 @@
 # Blood on the Clocktower - Web App
 
-A web-based implementation of the social deduction board game *Blood on the Clocktower*. One player acts as the Storyteller (host), while others play as townsfolk or demons, trying to figure out who is good and who is evil.
+A web-based helper for the social deduction board game *Blood on the Clocktower*. One player is the Storyteller (host). The app runs the lobby and secretly deals each player a character. The game itself (nights, days, votes) is played in person.
 
 ## Prerequisites
 
-- **Node.js** (v16 or higher)
-- **npm** (v7 or higher, comes with Node.js)
+- **Node.js 22** (22.13 or newer; CI and the Docker image use Node 22)
+- **npm** (comes with Node.js)
+- Optional: **nodemon**, only for `npm run dev` in `server/`. It is not a project dependency, so install it with `npm install -g nodemon`
+- Optional: **Docker** with the Compose plugin, to run the container
 
 ## Installation
 
-1. **Clone the repository** (if you haven't already):
-   ```bash
-   git clone <repository-url>
-   cd botc_app
-   ```
-
-2. **Install server dependencies**:
-   ```bash
-   cd server
-   npm install
-   cd ..
-   ```
-
-3. **Install client dependencies**:
-   ```bash
-   cd client
-   npm install
-   cd ..
-   ```
+```bash
+git clone <repository-url>
+cd botc_app
+(cd server && npm ci)
+(cd client && npm ci)
+```
 
 ## Starting the App
 
-You'll need to run the server and client in separate terminal windows.
-
-### Terminal 1: Start the Server
+Build the client, copy it to where the server looks for it, then start the server:
 
 ```bash
-cd server
-npm run dev
+(cd client && npm run build)
+rm -rf server/public && cp -r client/dist server/public
+cd server && npm start
 ```
 
-The server will start on `http://localhost:3001`
+Open `http://localhost:3001`. The server serves both the page and the socket connection.
 
-**For production**, use:
-```bash
-npm start
-```
-
-### Terminal 2: Start the Client (Development)
+### With Docker
 
 ```bash
-cd client
-npm run dev
+docker compose up --build
 ```
 
-The client will open in your browser at `http://localhost:5173`
+This serves the app on `http://localhost:3001`, reachable only from the same machine.
+
+### Development
+
+- **Server with auto-reload:** in `server/`, run `npm run dev` (needs nodemon) or `node --watch server.js`.
+- **Client dev server:** in `client/`, run `npm run dev` and open `http://localhost:5173`. This is for UI work only. It has no proxy to the game server, so creating and joining rooms doesn't work there. To test a real game, use the build steps above.
 
 ## How to Use
 
-### Home Screen
-When you first load the app, you'll see two options:
-
-- **Join Game** - Click this to join as a Player
-- **Host (Storyteller)** - Click this to be the Storyteller (game host)
-
-### As a Storyteller (Host)
+### As the Storyteller (Host)
 
 1. Click **Host (Storyteller)** on the home screen
-2. Set up your game with the players
-3. Select the roles for your game from available options (Knight, Chef, Noble, Steward, etc.)
-4. Manage the game flow by guiding players through:
-   - Night phases (when roles activate)
-   - Day phases (when players vote)
-   - Announcements and role-specific reminders
+2. Upload a script JSON: the official array format, or `{ "scriptName": ..., "characters": [...] }`. `Contempt.json` in this repo is an example
+3. Click **Create Room** and share the 5-character room code
+4. When 5-20 players have joined, click **Start Game**. You see everyone's character
+
+The script needs enough characters of each team for the player count. Games of 16 or more use Travellers; if the script has none, the app adds them.
 
 ### As a Player
 
 1. Click **Join Game** on the home screen
-2. Wait to be assigned a role by the Storyteller
-3. Keep your role secret from other players
-4. Participate in day votes and night phase actions based on your role
-5. Work with your team to win the game:
-   - **Townsfolk** (good): Find and eliminate the demon to win
-   - **Demon** (evil): Eliminate townsfolk to reduce their numbers
+2. Enter the room code and your name (1-20 characters, unique in the room)
+3. Wait for the Storyteller to start the game
+4. Your character and its ability appear. Keep them secret
 
-## Game Roles
+If your phone locks or the Wi-Fi drops, the app rejoins your seat when it reconnects. In the lobby, a seat is held for 5 minutes by default.
 
-The app includes various roles with unique abilities:
+## Socket Protocol
 
-- **Knight** - Knows 2 players that are not the demon
-- **Chef** - Knows how many pairs of evil players there are
-- **Noble** - Knows 3 safe players
-- **Steward** - Knows 1 good player
-- **Demon** - The main evil role (only one per game)
+The client and server talk over Socket.io. The handlers are in `server/app.js`.
 
-And many more! Each role has its own special ability revealed during night phases.
+Client → server:
 
-## Building for Production
+| Event | Payload | Sent by | Success reply | Failure reply |
+|---|---|---|---|---|
+| `create_room` | `{ scriptName?, characters: [{ id, name, team }] }` | Storyteller | `room_created` | `error` |
+| `join_room` | `{ roomCode, playerName }` | Player | `join_success`; the Storyteller gets `players_updated` | `error` |
+| `start_game` | `{ roomCode }` | Storyteller | `game_started`; each player gets `receive_character` | `error` |
+| `rejoin` | `{ roomCode, token }` | Either | `rejoin_success`; if a player rejoined, the Storyteller gets `players_updated` | `rejoin_failed`, or `error` if rate limited |
+| `leave_room` | `{}` (ignored) | Either | `left_room`; if a player left, the Storyteller gets `players_updated`; if the Storyteller left, the players get `room_closed` | `error` if rate limited |
 
-To create a production build of the client:
+Server → client:
+
+| Event | Payload | Sent to |
+|---|---|---|
+| `room_created` | `{ roomCode, token }` | Storyteller |
+| `join_success` | `{ roomCode, script, token }` | The joining player |
+| `players_updated` | `[{ id, name, connected }]` | Storyteller |
+| `receive_character` | `{ character: { id, name, team } }` | Each player, own character only |
+| `game_started` | `{ assignments: [{ playerName, character }] }` | Storyteller |
+| `rejoin_success` | Storyteller: `{ role, roomCode, players, assignments\|null }`; player: `{ role, roomCode, script, character\|null }` | The rejoining socket |
+| `rejoin_failed` | `{ reason }` | The rejoining socket |
+| `left_room` | `{}` | The leaving socket |
+| `room_closed` | `{ reason }` | Sockets removed from a room they didn't choose to leave |
+| `error` | A plain string, not an object | The socket whose request failed |
+
+After a drop, the client sends `rejoin` with the `token` it got from `room_created` or `join_success`.
+
+## Configuration
+
+Server environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `3001` | Port to listen on |
+| `ALLOWED_ORIGINS` | `allowedOrigins` in `server/app.js` | Comma-separated web origins allowed to connect |
+| `RECONNECT_GRACE_MS` | `300000` (5 min) | How long a disconnected member is kept in the lobby |
+
+## Tests
 
 ```bash
-cd client
-npm run build
+(cd client && npm run lint && npm test)
+(cd server && npm test)
+(cd server && npm run eval)      # end-to-end; copy the client build first
+bash deploy/test/run-tests.sh
 ```
-
-This will create an optimized build in `client/dist/`
 
 ## Troubleshooting
 
-### Can't connect to the server?
-- Make sure the server is running on port 3001
-- Check that `http://localhost:3001` is accessible
-- Look for error messages in the server terminal
-
-### Port already in use?
-- Server default: `3001`
-- Client default: `5173`
-- You can modify the ports in `server/server.js` and `client/vite.config.js` if needed
-
-### Dependencies issues?
-- Delete `node_modules` and `package-lock.json`, then reinstall:
-  ```bash
-  rm -rf node_modules package-lock.json
-  npm install
-  ```
+- **Can't create or join a room on port 5173:** expected, see [Development](#development). Use `http://localhost:3001`.
+- **`nodemon: not found`:** install it globally, or run `node --watch server.js`.
+- **Port 3001 in use:** start the server with another port, for example `PORT=3002 npm start`.
+- **Dependency problems:** run `npm ci` again in `server/` or `client/`. It reinstalls from the lockfile.
 
 ## Project Structure
 
 ```
 botc_app/
-├── server/          # Express.js backend with Socket.io
-│   ├── server.js    # Main server file
-│   └── package.json
-├── client/          # React + Vite frontend
-│   ├── src/
-│   │   ├── App.jsx
-│   │   ├── StorytellerView.jsx
-│   │   ├── PlayerView.jsx
-│   │   └── roles.json
-│   └── package.json
-└── README.md        # This file
+├── server/              # Express + Socket.io backend
+│   ├── server.js        # Entry point
+│   ├── app.js           # HTTP and socket handlers
+│   ├── gameLogic.js     # Team table and character dealing
+│   ├── tests/           # Jest tests
+│   └── evals/           # End-to-end scenarios
+├── client/              # React + Vite frontend
+│   └── src/
+│       ├── App.jsx
+│       ├── StorytellerView.jsx
+│       ├── PlayerView.jsx
+│       ├── scriptParser.js
+│       ├── session.js
+│       └── roles.json
+├── deploy/              # Deploy script (see deploy/README.md)
+├── Dockerfile
+└── docker-compose.yml
 ```
 
 ## Development Notes
 
-- The client communicates with the server via **Socket.io** for real-time game updates
-- The app uses **Tailwind CSS** for styling
-- The game state is managed through Socket.io events between client and server
-
-## License
-
-Refer to the project's license file for details.
+- Game state is in memory only. A server restart clears all rooms, and rooms expire after 6 hours.
