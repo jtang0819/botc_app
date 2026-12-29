@@ -116,6 +116,10 @@ docker compose up --build
 ```
 Uses `docker-compose.yml` to orchestrate the container.
 
+### Factory contract
+
+`.factory/verbs setup|test|lint|build|health|smoke` wraps the commands above (`health` checks port 3001, `smoke` needs docker and never touches the live compose project). `.factory/intake.js` decides which GitHub issues become factory tasks. Both are tested by `server/tests/factory_*.test.js`.
+
 ### Dependencies
 
 **Install/update dependencies:**

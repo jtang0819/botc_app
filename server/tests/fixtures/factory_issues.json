@@ -1,0 +1,5 @@
+[
+  { "number": 1, "title": "Opened by the owner", "user": { "login": "repo-owner" }, "author_association": "OWNER", "labels": [] },
+  { "number": 2, "title": "Opened by a stranger", "user": { "login": "stranger" }, "author_association": "NONE", "labels": [{ "name": "bug" }] },
+  { "number": 3, "title": "Opened by a stranger, labelled by the owner", "user": { "login": "stranger" }, "author_association": "NONE", "labels": [{ "name": "bug" }, { "name": "factory" }] }
+]
